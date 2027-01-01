@@ -365,6 +365,10 @@ fn glow_line(painter: &Painter, points: Vec<Pos2>, width: f32, colour: Color32) 
 #[cfg(windows)]
 fn settle_window() {
     use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
         SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
@@ -378,7 +382,7 @@ fn settle_window() {
         bottom: 0,
     };
     // SAFETY: plain Win32 calls on our own window. The title ends in a zero, and `area`
-    // is a valid place to write to.
+    // is a valid place to write to. Both window settings are 4 bytes long.
     unsafe {
         let window = FindWindowW(std::ptr::null(), title.as_ptr());
         if window.is_null() || GetWindowRect(window, &mut area) == 0 {
@@ -387,6 +391,14 @@ fn settle_window() {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         if style & WS_EX_NOACTIVATE as isize == 0 {
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+            // Windows 11 gives every window a shadow and round corners, which would show
+            // as a faint box around the pill.
+            for (setting, value) in [
+                (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
+                (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND),
+            ] {
+                DwmSetWindowAttribute(window, setting as u32, (&raw const value).cast(), 4);
+            }
         }
         let left = (GetSystemMetrics(SM_CXSCREEN) - (area.right - area.left)) / 2;
         if (area.left, area.top) != (left, 8) {

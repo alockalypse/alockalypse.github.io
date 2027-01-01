@@ -1,0 +1,35 @@
+# Settings for the assistant. Restart it after changing anything here.
+# Put Windows paths in 'single quotes', so that backslashes work.
+
+# Any Ollama model that supports tools. If you change it, run: ollama pull <name>
+model = "qwen3.5:9b"
+ollama_url = "http://127.0.0.1:11434"
+
+# Where "find files" looks. Folders that don't exist are skipped.
+search_folders = [
+    '~/Documents',
+    '~/Downloads',
+    '~/Desktop',
+    '~/OneDrive/Documents',
+    '~/OneDrive/Desktop',
+]
+
+# The one file that notes are added to.
+notes_file = '~/assistant-notes.txt'
+
+# The only apps it can open: what you say = the exact name in your Start menu.
+[apps]
+spotify = "Spotify"
+chrome = "Google Chrome"
+discord = "Discord"
+steam = "Steam"
+"vs code" = "Visual Studio Code"
+
+# Both are off by default. They need: setup.ps1 -Voice
+[voice]
+push_to_talk = false
+spoken_replies = false
+talk_key = "right ctrl"  # or f1 to f12, scroll lock, pause
+whisper_model = "small.en"  # if you change it, run setup.ps1 -Voice again
+voice = "af_heart"
+speed = 1.0

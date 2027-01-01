@@ -1,0 +1,4 @@
+# Only needed for push-to-talk and spoken replies. Typed mode needs nothing extra.
+faster-whisper==1.2.1
+kokoro-onnx==0.7.0
+sounddevice==0.5.6

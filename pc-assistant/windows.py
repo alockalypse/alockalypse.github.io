@@ -54,16 +54,19 @@ def _powershell(script: str) -> list[dict[str, str]]:
 def installed_apps() -> list[dict[str, str]]:
     """The Start menu again, with a guess at the program behind each app's windows."""
     done = _powershell(
-        "function Store-Program($id) {"  # a Store app's program is named in its manifest
+        "function Store-Program($id, $name) {"  # a Store app's program is named in its manifest
         "  $family, $app = $id -split '!';"
         "  $package = Get-AppxPackage -Name ($family -replace '_[^_]*$') | Select-Object -First 1;"
         "  if (-not $package) { return '' };"
+        # The manifest can name a small starter, as Spotify's does, so prefer a program with the app's own name.
+        "  if ($name -match '^[\\w .+-]+$' -and (Test-Path -LiteralPath (Join-Path $package.InstallLocation ($name + '.exe')))) {"
+        "    return $name + '.exe' };"
         "  [xml]$manifest = Get-Content -LiteralPath (Join-Path $package.InstallLocation 'AppxManifest.xml');"
         "  [string]($manifest.Package.Applications.Application | Where-Object Id -eq $app).Executable };"
         "$items = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').Items();"
         "ConvertTo-Json -Compress -InputObject @($items | ForEach-Object { [pscustomobject]@{"
         "name = $_.Name; id = $_.Path;"
-        "target = $(if ($_.Path -like '*_*!*') { try { Store-Program $_.Path } catch { '' } }"
+        "target = $(if ($_.Path -like '*_*!*') { try { Store-Program $_.Path $_.Name } catch { '' } }"
         "  else { [string]$_.ExtendedProperty('System.Link.TargetParsingPath') });"
         "arguments = [string]$_.ExtendedProperty('System.Link.Arguments') } })"
     )

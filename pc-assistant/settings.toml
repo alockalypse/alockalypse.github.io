@@ -17,7 +17,7 @@ search_folders = [
 # The one file that notes are added to.
 notes_file = '~/assistant-notes.txt'
 
-# The only apps it can open: what you say = the exact name in your Start menu.
+# The only apps it can open, close or minimise: what you say = the exact name in your Start menu.
 [apps]
 spotify = "Spotify"
 chrome = "Google Chrome"
@@ -25,7 +25,21 @@ discord = "Discord"
 steam = "Steam"
 "vs code" = "Visual Studio Code"
 
-# Both are off by default. They need: setup.ps1 -Voice
+# The program behind each app's windows, used to close and minimise it.
+# To find one: right-click the app in Task Manager and choose Go to details.
+[programs]
+spotify = "Spotify.exe"
+chrome = "chrome.exe"
+discord = "Discord.exe"
+steam = "steamwebhelper.exe"
+"vs code" = "Code.exe"
+
+# For the desktop app. Press the shortcut to start listening, and again to stop.
+# Use ctrl, alt, shift or super (the Windows key) with a letter, number, f1 to f24 or space.
+[app]
+shortcut = "ctrl+shift+f9"
+
+# For running it in PowerShell. Both are off by default. They need: setup.ps1 -Voice
 [voice]
 push_to_talk = false
 spoken_replies = false

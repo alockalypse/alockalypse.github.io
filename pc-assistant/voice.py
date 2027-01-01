@@ -1,6 +1,7 @@
-"""Push-to-talk microphone, Whisper speech-to-text and Kokoro speech. All on this PC.
+"""Microphone, Whisper speech-to-text and Kokoro speech. All on this PC.
 
-The microphone is only open while the talk key is held down.
+The microphone is only open while the talk key is held down or, in the app, between
+turning listening on and off. It always closes after MAX_RECORD_SECONDS.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 MODELS = Path(__file__).resolve().parent / "models"
 SAMPLE_RATE = 16000
@@ -104,16 +105,18 @@ class Speaker:
 
 
 class Listener:
-    def __init__(self, key: str, whisper_model: str):
+    def __init__(self, whisper_model: str, key: str | None = None):
+        """`key` is the key to hold. Leave it out if something else starts and stops recording."""
         import numpy
         import sounddevice
 
-        if key.casefold() not in KEYS:
-            raise ValueError(f"talk_key must be one of: {', '.join(KEYS)}")
-        if sys.platform != "win32":
-            raise RuntimeError("Push-to-talk only works on Windows")
+        if key is not None:
+            if key.casefold() not in KEYS:
+                raise ValueError(f"talk_key must be one of: {', '.join(KEYS)}")
+            if sys.platform != "win32":
+                raise RuntimeError("Push-to-talk only works on Windows")
+            self._vk = KEYS[key.casefold()]
         self._np, self._sd = numpy, sounddevice
-        self._vk = KEYS[key.casefold()]
         self._whisper = load_whisper(whisper_model, offline=True)
 
     def _held(self) -> bool:
@@ -125,6 +128,13 @@ class Listener:
         while not self._held():
             time.sleep(0.02)
         on_start()
+        audio = self.record_while(self._held)
+        while self._held():  # after the time limit, wait for the key to come up
+            time.sleep(0.02)
+        return audio
+
+    def record_while(self, keep_going: Callable[[], bool]) -> Any:
+        """Record for as long as keep_going() is true, up to the limit."""
         chunks: list[Any] = []
         started = time.monotonic()
         with self._sd.InputStream(
@@ -133,10 +143,8 @@ class Listener:
             dtype="float32",
             callback=lambda data, *_: chunks.append(data.copy()),
         ):
-            while self._held() and time.monotonic() - started < MAX_RECORD_SECONDS:
+            while keep_going() and time.monotonic() - started < MAX_RECORD_SECONDS:
                 time.sleep(0.02)
-        while self._held():  # after the time limit, wait for the key to come up
-            time.sleep(0.02)
         if not chunks or time.monotonic() - started < MIN_RECORD_SECONDS:
             return None
         return self._np.concatenate(chunks).reshape(-1)

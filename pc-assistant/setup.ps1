@@ -1,10 +1,12 @@
 # Sets up the assistant on Windows. Safe to run again.
 #
 #   powershell -ExecutionPolicy Bypass -File .\setup.ps1          typed mode
-#   powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Voice   also push-to-talk and speech
+#   powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Voice   also the microphone and speech
+#   powershell -ExecutionPolicy Bypass -File .\setup.ps1 -App     also the desktop app (needs Rust)
 #
-# It installs nothing outside this folder, except the model, which Ollama stores itself.
-param([switch]$Voice)
+# It installs nothing outside this folder, except the model, which Ollama stores itself,
+# and the Rust packages that -App builds with, which Rust keeps in your user folder.
+param([switch]$Voice, [switch]$App)
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -43,6 +45,16 @@ if ($Voice) {
     Write-Host "Downloading the speech models (about 850 MB the first time)..."
     & $python -c "import assistant, voice; voice.download_kokoro(); voice.load_whisper(assistant.load_settings(assistant.HERE / 'settings.toml')['voice']['whisper_model'], offline=False)"
     Assert-Ok "Downloading the speech models"
+}
+
+if ($App) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "Rust was not found. Install it from https://rustup.rs, then open a new PowerShell window and run this again."
+    }
+    Write-Host "Building the desktop app (a few minutes the first time)..."
+    cargo build --release --locked --manifest-path app\Cargo.toml
+    Assert-Ok "Building the desktop app (if it is open, close it first)"
+    Write-Host "Built: $(Join-Path $PSScriptRoot 'app\target\release\pc-assistant.exe')"
 }
 
 Write-Host ""

@@ -1,9 +1,10 @@
-"""A small assistant for a Windows PC. It runs locally and can do five things.
+"""A small assistant for a Windows PC. It runs locally and can do seven things.
 
     python assistant.py              type requests
     python assistant.py --dry-run    say what would happen, without doing it
     python assistant.py --talk       hold a key and speak instead of typing
     python assistant.py --speak      read replies aloud
+    python assistant.py --app        used by the desktop app, see app_bridge.py
     python assistant.py --check      check that Ollama and the approved apps are ready
 
 The model only picks an action. actions.py decides whether it is allowed, and the
@@ -29,6 +30,7 @@ from actions import ActionError, Actions, start_menu_apps, tool_definitions
 HERE = Path(__file__).resolve().parent
 MAX_ACTIONS_PER_REQUEST = 3
 REMEMBERED_REQUESTS = 6
+MODEL_OPTIONS = {"temperature": 0, "num_ctx": 8192}
 MODEL_TIMEOUT = 180  # the first request also loads the model
 
 SYSTEM_PROMPT = """You are a voice assistant on the user's Windows PC. Use a tool whenever the \
@@ -50,7 +52,9 @@ SETTING_TYPES: dict[str, Any] = {
     "search_folders": list,
     "notes_file": str,
     "apps": dict,
+    "programs": dict,
     "voice": dict,
+    "app": dict,
 }
 VOICE_TYPES: dict[str, Any] = {
     "push_to_talk": bool,
@@ -82,10 +86,13 @@ def load_settings(path: Path) -> dict[str, Any]:
         raise SetupError(f"{path.name} has a mistake in it: {exc}\nPut Windows paths in 'single quotes'.") from exc
     _check_types(settings, SETTING_TYPES, path.name)
     _check_types(settings["voice"], VOICE_TYPES, f"{path.name} [voice]")
+    _check_types(settings["app"], {"shortcut": str}, f"{path.name} [app]")
     if not all(isinstance(p, str) for p in settings["search_folders"]):
         raise SetupError(f"{path.name}: search_folders must be a list of paths in quotes")
     if not settings["apps"] or not all(isinstance(v, str) for v in settings["apps"].values()):
         raise SetupError(f'{path.name}: each line under [apps] should look like: spotify = "Spotify"')
+    if not all(isinstance(v, str) for v in settings["programs"].values()):
+        raise SetupError(f'{path.name}: each line under [programs] should look like: spotify = "Spotify.exe"')
     return settings
 
 
@@ -128,6 +135,13 @@ class Ollama:
         if "tools" not in info.get("capabilities", ["tools"]):
             raise SetupError(f"{self.model} can't use tools. Choose one that can in settings.toml.")
 
+    def warm_up(self) -> None:
+        """Load the model now, so that the next request doesn't have to wait for it."""
+        try:
+            self._post("/api/chat", {"model": self.model, "messages": [], "options": MODEL_OPTIONS}, MODEL_TIMEOUT)
+        except (OSError, ValueError):
+            pass  # the next real request reports the problem
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         """Return the model's message. Raises ActionError with a readable reason."""
         body: dict[str, Any] = {
@@ -135,7 +149,7 @@ class Ollama:
             "messages": messages,
             "tools": tools,
             "stream": False,
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "options": MODEL_OPTIONS,
         }
         if self._send_think:
             body["think"] = False  # quicker, and these are simple requests
@@ -281,6 +295,10 @@ def run(args: argparse.Namespace) -> int:
     ollama = Ollama(settings["ollama_url"], settings["model"])
     if args.check:
         return 0 if check(ollama, settings["apps"]) else 1
+    if args.app:
+        import app_bridge
+
+        return app_bridge.run(settings, ollama)
     ollama.check()
 
     talk = args.talk or (voice_settings["push_to_talk"] and not args.type)
@@ -294,7 +312,7 @@ def run(args: argparse.Namespace) -> int:
             if speak:
                 speaker = voice.Speaker(voice_settings["voice"], voice_settings["speed"])
             if talk:
-                listener = voice.Listener(voice_settings["talk_key"], voice_settings["whisper_model"])
+                listener = voice.Listener(voice_settings["whisper_model"], voice_settings["talk_key"])
         except Exception as exc:
             raise SetupError(f"Voice isn't ready: {exc}\nRun setup.ps1 -Voice, or use --type --quiet.") from exc
 
@@ -322,9 +340,10 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="A small local assistant that can do five things.")
+    parser = argparse.ArgumentParser(description="A small local assistant that can do seven things.")
     parser.add_argument("--dry-run", action="store_true", help="say what would happen, without doing it")
     parser.add_argument("--check", action="store_true", help="check that everything is ready, then stop")
+    parser.add_argument("--app", action="store_true", help=argparse.SUPPRESS)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--talk", action="store_true", help="hold a key and speak")
     source.add_argument("--type", action="store_true", help="type requests (the default)")
@@ -338,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return run(parser.parse_args(argv))
     except SetupError as exc:
-        print(exc, file=sys.stderr)
+        print(exc, file=sys.stderr)  # the desktop app shows this too
         return 1
     except KeyboardInterrupt:
         return 0

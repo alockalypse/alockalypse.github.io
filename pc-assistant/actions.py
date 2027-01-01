@@ -63,6 +63,65 @@ def launch_app_id(app_id: str) -> None:
     subprocess.Popen([str(explorer), "shell:AppsFolder\\" + app_id], close_fds=True)
 
 
+def _windows_of(process: str) -> list[int]:
+    """The normal, visible windows belonging to one program, such as Spotify.exe."""
+    if sys.platform != "win32":
+        raise ActionError("Closing and minimising only work on Windows.")
+    from ctypes import wintypes as w
+
+    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    callback_type = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user32.EnumWindows.argtypes = [callback_type, w.LPARAM]
+    user32.IsWindowVisible.argtypes = user32.GetWindowTextLengthW.argtypes = [w.HWND]
+    user32.GetWindow.argtypes, user32.GetWindow.restype = [w.HWND, w.UINT], w.HWND
+    user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+    kernel32.OpenProcess.argtypes, kernel32.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+
+    def program(window: int) -> str:
+        pid = w.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # may only ask for its name
+        if not handle:
+            return ""
+        try:
+            path, size = ctypes.create_unicode_buffer(32768), w.DWORD(32768)
+            found = kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
+            return path.value.rpartition("\\")[2] if found else ""
+        finally:
+            kernel32.CloseHandle(handle)
+
+    windows: list[int] = []
+
+    def visit(window: int, _: int) -> bool:
+        main_window = not user32.GetWindow(window, 4)  # 4 = its owner; pop-ups have one
+        if main_window and user32.IsWindowVisible(window) and user32.GetWindowTextLengthW(window):
+            if program(window).casefold() == process.casefold():
+                windows.append(window)
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
+    return windows
+
+
+def close_windows(process: str) -> int:
+    """Same as clicking the X, so an app can still ask about unsaved work. Never forced."""
+    return sum(_post(window, 0x0010, 0) for window in _windows_of(process))  # WM_CLOSE
+
+
+def minimise_windows(process: str) -> int:
+    return sum(_post(window, 0x0112, 0xF020) for window in _windows_of(process))  # WM_SYSCOMMAND, SC_MINIMIZE
+
+
+def _post(window: int, message: int, value: int) -> bool:
+    from ctypes import wintypes as w
+
+    post = ctypes.WinDLL("user32").PostMessageW
+    post.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+    return bool(post(window, message, value, 0))
+
+
 def press_play_pause() -> None:
     if sys.platform != "win32":
         raise ActionError("The play/pause key only works on Windows.")
@@ -116,18 +175,24 @@ class Actions:
         list_apps: Callable[[], dict[str, str]] = start_menu_apps,
         launch: Callable[[str], None] = launch_app_id,
         play_pause: Callable[[], None] = press_play_pause,
+        close: Callable[[str], int] = close_windows,
+        minimise: Callable[[str], int] = minimise_windows,
     ):
         self.apps = {k.strip().casefold(): v for k, v in settings["apps"].items()}
+        self.programs = {k.strip().casefold(): v for k, v in settings["programs"].items()}
         self.search_folders = [Path(p).expanduser() for p in settings["search_folders"]]
         self.notes_file = Path(settings["notes_file"]).expanduser()
         self.announce = announce
         self.dry_run = dry_run
         self._list_apps, self._launch, self._play_pause = list_apps, launch, play_pause
+        self._close, self._minimise = close, minimise
         self._installed: dict[str, str] | None = None
         self._timers: set[threading.Timer] = set()
         self._lock = threading.Lock()
         self.table: dict[str, Callable[[dict[str, Any]], Result]] = {
             "open_app": self.open_app,
+            "close_app": self.close_app,
+            "minimise_app": self.minimise_app,
             "play_pause_media": self.play_pause_media,
             "set_timer": self.set_timer,
             "find_files": self.find_files,
@@ -142,10 +207,32 @@ class Actions:
             raise ActionError("I didn't get the details for that. Try saying it again.")
         return action(args)
 
-    def open_app(self, args: dict[str, Any]) -> Result:
+    def _approved(self, args: dict[str, Any]) -> str:
         wanted = _one_line(args.get("app")).casefold()
         if wanted not in self.apps:
             raise ActionError(f"{wanted or 'That app'} isn't on your approved list.")
+        return wanted
+
+    def close_app(self, args: dict[str, Any]) -> Result:
+        return self._window_action(args, self._close, "close", "Closing")
+
+    def minimise_app(self, args: dict[str, Any]) -> Result:
+        return self._window_action(args, self._minimise, "minimise", "Minimising")
+
+    def _window_action(self, args: dict[str, Any], act: Callable[[str], int], verb: str, doing: str) -> Result:
+        wanted = self._approved(args)
+        name = self.apps[wanted]
+        program = self.programs.get(wanted)
+        if program is None:
+            raise ActionError(f"I don't know which program {name} is. Add it under [programs] in settings.toml.")
+        if self.dry_run:
+            return Result(f"Test mode: I would {verb} {name}.")
+        if not act(program):
+            raise ActionError(f"I can't find an open {name} window that I can {verb}.")
+        return Result(f"{doing} {name}.")
+
+    def open_app(self, args: dict[str, Any]) -> Result:
+        wanted = self._approved(args)
         menu_name = self.apps[wanted]
         if self.dry_run:
             return Result(f"Test mode: I would open {menu_name}.")
@@ -267,6 +354,18 @@ def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
         tool(
             "open_app",
             "Open one of the approved apps.",
+            {"app": {"type": "string", "enum": app_names}},
+            ["app"],
+        ),
+        tool(
+            "close_app",
+            "Close all windows of one of the approved apps.",
+            {"app": {"type": "string", "enum": app_names}},
+            ["app"],
+        ),
+        tool(
+            "minimise_app",
+            "Minimise (hide) all windows of one of the approved apps.",
             {"app": {"type": "string", "enum": app_names}},
             ["app"],
         ),

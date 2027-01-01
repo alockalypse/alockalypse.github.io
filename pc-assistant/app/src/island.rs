@@ -10,20 +10,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
-    ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, ViewportBuilder, ViewportCommand,
+    ViewportId, pos2, vec2,
 };
 
 use crate::bridge::State;
+use crate::glass;
 
 const TITLE: &str = "Vesper island";
-const SIZE: egui::Vec2 = vec2(680.0, 84.0);
+const SIZE: egui::Vec2 = vec2(680.0, 60.0);
 const TEXT_TIME: Duration = Duration::from_secs(6);
-const FRAME: Duration = Duration::from_millis(33);
+pub const FRAME: Duration = Duration::from_millis(33);
 const MAX_CHARS: usize = 60;
 
-const RING: f32 = 27.0;
-const HEIGHT: f32 = 62.0;
+const RING: f32 = 17.0;
+const HEIGHT: f32 = 42.0;
 const BARS: usize = 22;
 
 const CYAN: Color32 = Color32::from_rgb(70, 215, 255);
@@ -31,8 +32,8 @@ const GOLD: Color32 = Color32::from_rgb(255, 190, 80);
 const RED: Color32 = Color32::from_rgb(255, 95, 70);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Mood {
-    /// Only the trigger word is being listened for. Dim and still.
+pub enum Mood {
+    /// Nothing is going on, or only the trigger word is being listened for. Dim and still.
     #[default]
     Quiet,
     Listening,
@@ -59,7 +60,7 @@ struct Face {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct View {
     mood: Mood,
-    /// Small words above the text. With no text either, only the ring is shown.
+    /// Small words before the text. With no text either, only the ring is shown.
     label: &'static str,
     text: String,
 }
@@ -81,6 +82,10 @@ impl Island {
             face.levels.pop_front();
         }
         face.levels.push_back(level.clamp(0.0, 1.0));
+    }
+
+    pub fn level(&self) -> f32 {
+        self.face.lock().unwrap().levels.back().copied().unwrap_or(0.0)
     }
 
     /// Work out what to show. `waking` is whether the microphone is open for the trigger word.
@@ -147,6 +152,7 @@ fn view(state: State, text: Option<(&str, Mood)>, waking: bool) -> Option<View> 
     let (mood, label, words) = match (state, text) {
         (State::Listening, _) => (Mood::Listening, "LISTENING", ""),
         (State::Awake, _) => (Mood::Listening, "AT YOUR SERVICE", ""),
+        (State::Dictating, text) => (Mood::Listening, "DICTATING", text.map_or("", |(words, _)| words)),
         (State::Thinking, text) => (Mood::Thinking, "THINKING", text.map_or("", |(words, _)| words)),
         (_, Some((words, Mood::Problem))) => (Mood::Problem, "PROBLEM", words),
         (_, Some((words, mood))) => (mood, "VESPER", words),
@@ -175,24 +181,17 @@ fn draw(ui: &mut egui::Ui, face: &mut Face) {
     let painter = ui.painter().clone();
     let (time, step) = ui.input(|input| (input.time as f32, input.stable_dt.min(0.1)));
     let mood = face.view.mood;
-    let colour = match mood {
-        Mood::Thinking => GOLD,
-        Mood::Problem => RED,
-        _ => CYAN,
-    };
+    let colour = mood.colour();
     let level = face.levels.back().copied().unwrap_or(0.0);
 
     let label = painter.layout_no_wrap(face.view.label.into(), FontId::monospace(10.0), colour);
-    let text = painter.layout_no_wrap(
-        face.view.text.clone(),
-        FontId::proportional(16.0),
-        Color32::from_rgb(222, 246, 255),
-    );
+    let text = painter.layout_no_wrap(face.view.text.clone(), FontId::proportional(15.0), crate::BRIGHT);
     let bars = mood == Mood::Listening;
-    let words = label.size().x.max(text.size().x) + if bars { BARS as f32 * 6.0 + 14.0 } else { 0.0 };
+    let gap = if text.text().is_empty() { 0.0 } else { 10.0 };
+    let words = label.size().x + gap + text.size().x + if bars { BARS as f32 * 5.0 + 14.0 } else { 0.0 };
     let target = match mood {
         Mood::Quiet => HEIGHT,
-        _ => (HEIGHT + words + 30.0).min(SIZE.x - 8.0),
+        _ => (HEIGHT + words + 24.0).min(SIZE.x - 8.0),
     };
 
     // Glide open and shut.
@@ -207,33 +206,32 @@ fn draw(ui: &mut egui::Ui, face: &mut Face) {
     }
 
     let area = Rect::from_center_size(ui.max_rect().center(), vec2(face.width, HEIGHT));
-    if face.width > HEIGHT {
-        panel(&painter, area, colour);
-    }
+    glass::panel(&painter, area, HEIGHT / 2.0, false);
     let centre = pos2(area.left() + HEIGHT / 2.0, area.center().y);
-    ring(&painter, centre, mood, colour, level, time);
+    ring(&painter, centre, RING, mood, level, time);
     if face.width <= HEIGHT {
         return;
     }
 
     let inside = Rect::from_min_max(
-        pos2(area.left() + HEIGHT + 4.0, area.top()),
+        pos2(area.left() + HEIGHT + 2.0, area.top()),
         area.right_bottom() - vec2(14.0, 0.0),
     );
     let painter = painter.with_clip_rect(inside);
-    if text.text().is_empty() {
-        let start = Align2::LEFT_CENTER
-            .anchor_size(inside.left_center(), label.size())
-            .min;
-        painter.galley(start, label, colour);
-    } else {
-        painter.galley(inside.left_top() + vec2(0.0, 12.0), label, colour);
-        painter.galley(inside.left_top() + vec2(0.0, 27.0), text, Color32::WHITE);
-    }
+    let start = Align2::LEFT_CENTER
+        .anchor_size(inside.left_center(), label.size())
+        .min;
+    let after = inside.left_center() + vec2(label.size().x + gap, 0.0);
+    painter.galley(start, label, colour);
+    painter.galley(
+        Align2::LEFT_CENTER.anchor_size(after, text.size()).min,
+        text,
+        crate::BRIGHT,
+    );
     if bars {
         for (index, level) in face.levels.iter().rev().enumerate() {
-            let x = inside.right() - 4.0 - index as f32 * 6.0;
-            let half = 2.0 + level * 18.0;
+            let x = inside.right() - 2.0 - index as f32 * 5.0;
+            let half = 1.5 + level * 12.0;
             let fade = 1.0 - index as f32 / BARS as f32;
             let line = [pos2(x, area.center().y - half), pos2(x, area.center().y + half)];
             painter.line_segment(line, Stroke::new(2.5, colour.gamma_multiply(0.25 + 0.75 * fade)));
@@ -241,32 +239,21 @@ fn draw(ui: &mut egui::Ui, face: &mut Face) {
     }
 }
 
-/// The dark glass behind the words, with a glowing edge.
-fn panel(painter: &Painter, area: Rect, colour: Color32) {
-    let round = CornerRadius::same((HEIGHT / 2.0) as u8);
-    painter.rect_filled(area, round, Color32::from_rgba_unmultiplied(4, 14, 24, 225));
-    for (width, strength) in [(5.0, 0.10), (2.5, 0.22), (1.0, 0.8)] {
-        painter.rect_stroke(
-            area,
-            round,
-            Stroke::new(width, colour.gamma_multiply(strength)),
-            StrokeKind::Inside,
-        );
-    }
-    // Brighter stretches along the top and bottom edges.
-    let reach = (area.width() * 0.16).min(70.0);
-    for (x, y) in [
-        (area.center().x + reach * 0.6, area.top() + 0.5),
-        (area.center().x - reach * 0.6, area.bottom() - 0.5),
-    ] {
-        glow_line(painter, vec![pos2(x - reach, y), pos2(x + reach, y)], 1.5, colour);
+impl Mood {
+    fn colour(self) -> Color32 {
+        match self {
+            Mood::Thinking => GOLD,
+            Mood::Problem => RED,
+            _ => CYAN,
+        }
     }
 }
 
-fn ring(painter: &Painter, centre: Pos2, mood: Mood, colour: Color32, level: f32, time: f32) {
+/// The glowing ring. `size` is its radius.
+pub fn ring(painter: &Painter, centre: Pos2, size: f32, mood: Mood, level: f32, time: f32) {
     let quiet = mood == Mood::Quiet;
-    let strength = if quiet { 0.45 } else { 1.0 };
-    let colour = colour.gamma_multiply(strength);
+    let strength = if quiet { 0.6 } else { 1.0 };
+    let colour = mood.colour().gamma_multiply(strength);
     let (spin, beat) = match mood {
         Mood::Quiet => (0.0, 0.0),
         Mood::Listening => (time * 0.9, level),
@@ -278,24 +265,19 @@ fn ring(painter: &Painter, centre: Pos2, mood: Mood, colour: Color32, level: f32
         Mood::Problem => (0.0, 0.5 + 0.5 * (time * 6.0).sin()),
     };
 
-    painter.circle_filled(
-        centre,
-        RING + 2.0,
-        Color32::from_rgba_unmultiplied(4, 14, 24, if quiet { 150 } else { 225 }),
-    );
     for step in 1..=5 {
-        let radius = RING * (0.3 + 0.12 * step as f32) + beat * 4.0;
+        let radius = size * (0.3 + 0.12 * step as f32) + beat * size * 0.15;
         painter.circle_filled(centre, radius, colour.gamma_multiply(0.05 + 0.03 * beat));
     }
 
     // The outer edge, with marks like a dial.
-    painter.circle_stroke(centre, RING, Stroke::new(1.0, colour.gamma_multiply(0.55)));
-    for mark in 0..36 {
-        let angle = mark as f32 / 36.0 * TAU - spin * 0.15;
+    painter.circle_stroke(centre, size, Stroke::new(1.0, colour.gamma_multiply(0.55)));
+    for mark in 0..24 {
+        let angle = mark as f32 / 24.0 * TAU - spin * 0.15;
         let long = mark % 3 == 0;
         let line = [
-            at(centre, RING - if long { 4.0 } else { 2.0 }, angle),
-            at(centre, RING, angle),
+            at(centre, size * if long { 0.85 } else { 0.92 }, angle),
+            at(centre, size, angle),
         ];
         painter.line_segment(
             line,
@@ -307,10 +289,10 @@ fn ring(painter: &Painter, centre: Pos2, mood: Mood, colour: Color32, level: f32
         arc(
             painter,
             centre,
-            RING * 0.72,
+            size * 0.72,
             spin + part as f32 / 3.0 * TAU,
             TAU * 0.22,
-            2.5,
+            size * 0.1,
             colour,
         );
     }
@@ -319,15 +301,15 @@ fn ring(painter: &Painter, centre: Pos2, mood: Mood, colour: Color32, level: f32
         arc(
             painter,
             centre,
-            RING * 0.52,
+            size * 0.52,
             from,
             TAU * 0.3,
-            1.5,
+            size * 0.065,
             colour.gamma_multiply(0.8),
         );
     }
     // The core.
-    let core = RING * (0.2 + 0.16 * beat);
+    let core = size * (0.2 + 0.16 * beat);
     painter.circle_filled(centre, core * 1.5, colour.gamma_multiply(0.3));
     painter.circle_filled(centre, core, colour);
     painter.circle_filled(
@@ -349,7 +331,7 @@ fn arc(painter: &Painter, centre: Pos2, radius: f32, from: f32, length: f32, wid
 }
 
 fn glow_line(painter: &Painter, points: Vec<Pos2>, width: f32, colour: Color32) {
-    for (extra, strength) in [(5.0, 0.12), (2.5, 0.25)] {
+    for (extra, strength) in [(width * 2.0, 0.12), (width, 0.25)] {
         painter.add(Shape::line(
             points.clone(),
             Stroke::new(width + extra, colour.gamma_multiply(strength)),
@@ -366,8 +348,8 @@ fn glow_line(painter: &Painter, points: Vec<Pos2>, width: f32, colour: Color32) 
 fn settle_window() {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        DwmSetWindowAttribute,
+        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -383,7 +365,7 @@ fn settle_window() {
         bottom: 0,
     };
     // SAFETY: plain Win32 calls on our own window. The title ends in a zero, and `area`
-    // is a valid place to write to. Both window settings are 4 bytes long.
+    // is a valid place to write to. These window settings are 4 bytes long.
     unsafe {
         let window = FindWindowW(std::ptr::null(), title.as_ptr());
         if window.is_null() || GetWindowRect(window, &mut area) == 0 {
@@ -394,10 +376,11 @@ fn settle_window() {
         if new {
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
             // Windows 11 gives every window a shadow and round corners, which would show
-            // as a faint box around the pill.
+            // as a faint box around the pill. It would also slide the window in from the side.
             for (setting, value) in [
                 (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
                 (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND),
+                (DWMWA_TRANSITIONS_FORCEDISABLED, 1),
             ] {
                 DwmSetWindowAttribute(window, setting as u32, (&raw const value).cast(), 4);
             }
@@ -446,6 +429,7 @@ mod tests {
             State::Idle,
             State::Listening,
             State::Awake,
+            State::Dictating,
             State::Thinking,
         ] {
             assert!(view(state, None, true).is_some(), "{state:?}");

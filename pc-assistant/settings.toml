@@ -17,6 +17,9 @@ search_folders = [
 # The one file that notes are added to.
 notes_file = '~/assistant-notes.txt'
 
+# Requests that it couldn't do are listed here, as ideas for what to add next.
+missed_file = '~/vesper-missed.txt'
+
 # The only apps it can open, close or minimise: what you say = the exact name in your Start menu.
 [apps]
 spotify = "Spotify"
@@ -33,6 +36,15 @@ chrome = "chrome.exe"
 discord = "Discord.exe"
 steam = "steamwebhelper.exe"
 "vs code" = "Code.exe"
+
+# Say "gaming mode" to do all of these. Use the names from [apps].
+# Each mode can open, close and minimise apps. Add more in the same way.
+[modes.gaming]
+open = ["steam", "discord"]
+
+# [modes.work]
+# open = ["vs code", "chrome"]
+# close = ["steam"]
 
 # For the desktop app. Press the shortcut to start listening, and again to stop.
 # Use ctrl, alt, shift or super (the Windows key) with a letter, number, f1 to f24 or space.

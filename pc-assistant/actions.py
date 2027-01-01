@@ -2,17 +2,14 @@
 
 The language model only *suggests* an action name and some arguments. Each one is
 checked here before it runs. There is no action that deletes, sends, buys, runs a
-command, or opens a path or web address chosen by the model.
+command, or opens a path or web address chosen by the model. windows.py does the work.
 """
 
 from __future__ import annotations
 
-import ctypes
-import json
 import os
 import re
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -20,114 +17,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import windows
+from windows import ActionError
+
 MAX_TIMER_SECONDS = 24 * 60 * 60
 MAX_TIMERS = 20
 MAX_NOTE_CHARS = 1000
 MAX_RESULTS = 20
 SEARCH_SECONDS = 10
+VOLUME_STEP = 10
+TIMER_WORDS = {"timer", "timers", "the", "a", "my", "for"}
 SKIP_FOLDERS = {"node_modules", ".git", ".venv", "venv", "__pycache__", "appdata", "$recycle.bin"}
 
-
-class ActionError(Exception):
-    """A request that was refused or didn't work. The message is shown to the user."""
+NOT_SUPPORTED = "not_supported"  # handled in assistant.py, which adds it to the list of missed requests
 
 
 @dataclass
 class Result:
     spoken: str  # short, read aloud
     detail: str = ""  # extra lines, printed only
-
-
-# ---------- Windows-specific pieces ----------
-
-
-def start_menu_apps() -> dict[str, str]:
-    """Start menu name -> app ID, from Windows itself. The command is fixed text."""
-    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-        "ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID)"
-    )
-    done = subprocess.run(
-        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True,
-        timeout=20,
-        check=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return {item["Name"]: item["AppID"] for item in json.loads(done.stdout.decode("utf-8-sig"))}
-
-
-def launch_app_id(app_id: str) -> None:
-    explorer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "explorer.exe"
-    subprocess.Popen([str(explorer), "shell:AppsFolder\\" + app_id], close_fds=True)
-
-
-def _windows_of(process: str) -> list[int]:
-    """The normal, visible windows belonging to one program, such as Spotify.exe."""
-    if sys.platform != "win32":
-        raise ActionError("Closing and minimising only work on Windows.")
-    from ctypes import wintypes as w
-
-    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
-    callback_type = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
-    user32.EnumWindows.argtypes = [callback_type, w.LPARAM]
-    user32.IsWindowVisible.argtypes = user32.GetWindowTextLengthW.argtypes = [w.HWND]
-    user32.GetWindow.argtypes, user32.GetWindow.restype = [w.HWND, w.UINT], w.HWND
-    user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
-    kernel32.OpenProcess.argtypes, kernel32.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
-    kernel32.CloseHandle.argtypes = [w.HANDLE]
-
-    def program(window: int) -> str:
-        pid = w.DWORD()
-        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # may only ask for its name
-        if not handle:
-            return ""
-        try:
-            path, size = ctypes.create_unicode_buffer(32768), w.DWORD(32768)
-            found = kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
-            return path.value.rpartition("\\")[2] if found else ""
-        finally:
-            kernel32.CloseHandle(handle)
-
-    windows: list[int] = []
-
-    def visit(window: int, _: int) -> bool:
-        main_window = not user32.GetWindow(window, 4)  # 4 = its owner; pop-ups have one
-        if main_window and user32.IsWindowVisible(window) and user32.GetWindowTextLengthW(window):
-            if program(window).casefold() == process.casefold():
-                windows.append(window)
-        return True
-
-    user32.EnumWindows(callback_type(visit), 0)
-    return windows
-
-
-def close_windows(process: str) -> int:
-    """Same as clicking the X, so an app can still ask about unsaved work. Never forced."""
-    return sum(_post(window, 0x0010, 0) for window in _windows_of(process))  # WM_CLOSE
-
-
-def minimise_windows(process: str) -> int:
-    return sum(_post(window, 0x0112, 0xF020) for window in _windows_of(process))  # WM_SYSCOMMAND, SC_MINIMIZE
-
-
-def _post(window: int, message: int, value: int) -> bool:
-    from ctypes import wintypes as w
-
-    post = ctypes.WinDLL("user32").PostMessageW
-    post.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
-    return bool(post(window, message, value, 0))
-
-
-def press_play_pause() -> None:
-    if sys.platform != "win32":
-        raise ActionError("The play/pause key only works on Windows.")
-    key = 0xB3  # VK_MEDIA_PLAY_PAUSE
-    ctypes.windll.user32.keybd_event(key, 0, 0, 0)
-    ctypes.windll.user32.keybd_event(key, 0, 2, 0)
 
 
 # ---------- The actions ----------
@@ -165,6 +73,25 @@ def describe_duration(seconds: int) -> str:
     return " ".join(parts)
 
 
+@dataclass(eq=False)
+class Timer:
+    label: str
+    length: str
+    ends: float
+    clock: threading.Timer
+
+    def name(self) -> str:
+        return f"the {self.label or self.length} timer"
+
+    def seconds_left(self) -> int:
+        return max(1, round(self.ends - time.monotonic()))
+
+    def matches(self, words: list[str]) -> bool:
+        """Every word starts a word of its label or length. Numbers must match exactly."""
+        mine = f"{self.label} {self.length}".casefold().replace("-", " ").split()
+        return all(any(m == w or (not w.isdigit() and m.startswith(w)) for m in mine) for w in words)
+
+
 class Actions:
     def __init__(
         self,
@@ -172,29 +99,32 @@ class Actions:
         announce: Callable[[str], None],
         *,
         dry_run: bool = False,
-        list_apps: Callable[[], dict[str, str]] = start_menu_apps,
-        launch: Callable[[str], None] = launch_app_id,
-        play_pause: Callable[[], None] = press_play_pause,
-        close: Callable[[str], int] = close_windows,
-        minimise: Callable[[str], int] = minimise_windows,
+        pc: Any = windows,
     ):
         self.apps = {k.strip().casefold(): v for k, v in settings["apps"].items()}
         self.programs = {k.strip().casefold(): v for k, v in settings["programs"].items()}
         self.search_folders = [Path(p).expanduser() for p in settings["search_folders"]]
         self.notes_file = Path(settings["notes_file"]).expanduser()
+        self.missed_file = Path(settings["missed_file"]).expanduser()
         self.announce = announce
         self.dry_run = dry_run
-        self._list_apps, self._launch, self._play_pause = list_apps, launch, play_pause
-        self._close, self._minimise = close, minimise
+        self.pc = pc
+        self.modes = {k.strip().casefold(): v for k, v in settings["modes"].items()}
         self._installed: dict[str, str] | None = None
-        self._timers: set[threading.Timer] = set()
+        self._timers: list[Timer] = []
         self._lock = threading.Lock()
         self.table: dict[str, Callable[[dict[str, Any]], Result]] = {
             "open_app": self.open_app,
             "close_app": self.close_app,
             "minimise_app": self.minimise_app,
+            "show_app": self.show_app,
+            "start_mode": self.start_mode,
             "play_pause_media": self.play_pause_media,
+            "skip_track": self.skip_track,
+            "set_volume": self.set_volume,
             "set_timer": self.set_timer,
+            "check_timers": self.check_timers,
+            "cancel_timer": self.cancel_timer,
             "find_files": self.find_files,
             "add_note": self.add_note,
         }
@@ -207,6 +137,34 @@ class Actions:
             raise ActionError("I didn't get the details for that. Try saying it again.")
         return action(args)
 
+    def show_app(self, args: dict[str, Any]) -> Result:
+        wanted = self._approved(args)
+        name, program = self.apps[wanted], self.programs.get(wanted)
+        if self.dry_run:
+            return Result(f"Test mode: I would bring {name} to the front.")
+        if program and self.pc.show_window(program):
+            return Result(f"Here's {name}.")
+        return self.open_app(args)  # closed, or only in the tray
+
+    def start_mode(self, args: dict[str, Any]) -> Result:
+        """A set of apps to open, close and minimise, chosen by the user in settings.toml."""
+        wanted = re.sub(r"\s*mode$", "", _one_line(args.get("mode")).casefold())
+        if wanted not in self.modes:
+            raise ActionError(f"There's no {wanted or 'such'} mode in settings.toml.")
+        problems = []
+        for verb, action in (("close", self.close_app), ("minimise", self.minimise_app), ("open", self.open_app)):
+            for app in self.modes[wanted].get(verb, []):
+                try:
+                    action({"app": app})
+                except ActionError as exc:
+                    if verb == "open":  # an app that isn't open needs no closing
+                        problems.append(str(exc))
+        if problems:
+            raise ActionError(f"{wanted.capitalize()} mode didn't fully work. " + " ".join(problems))
+        if self.dry_run:
+            return Result(f"Test mode: I would start {wanted} mode.")
+        return Result(f"{wanted.capitalize()} mode is on.")
+
     def _approved(self, args: dict[str, Any]) -> str:
         wanted = _one_line(args.get("app")).casefold()
         if wanted not in self.apps:
@@ -214,10 +172,10 @@ class Actions:
         return wanted
 
     def close_app(self, args: dict[str, Any]) -> Result:
-        return self._window_action(args, self._close, "close", "Closing")
+        return self._window_action(args, self.pc.close_windows, "close", "Closing")
 
     def minimise_app(self, args: dict[str, Any]) -> Result:
-        return self._window_action(args, self._minimise, "minimise", "Minimising")
+        return self._window_action(args, self.pc.minimise_windows, "minimise", "Minimising")
 
     def _window_action(self, args: dict[str, Any], act: Callable[[str], int], verb: str, doing: str) -> Result:
         wanted = self._approved(args)
@@ -238,7 +196,7 @@ class Actions:
             return Result(f"Test mode: I would open {menu_name}.")
         if self._installed is None:
             try:
-                self._installed = self._list_apps()
+                self._installed = self.pc.start_menu_apps()
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
                 raise ActionError("I couldn't read your Start menu.") from exc
         by_name = {k.casefold(): v for k, v in self._installed.items()}
@@ -247,7 +205,7 @@ class Actions:
             self._installed = None  # look again next time, it may have just been installed
             raise ActionError(f"I can't find {menu_name} in your Start menu. Check its name in settings.toml.")
         try:
-            self._launch(app_id)
+            self.pc.launch_app_id(app_id)
         except OSError as exc:
             raise ActionError(f"Windows couldn't open {menu_name}.") from exc
         return Result(f"Opening {menu_name}.")
@@ -255,8 +213,38 @@ class Actions:
     def play_pause_media(self, args: dict[str, Any]) -> Result:
         if self.dry_run:
             return Result("Test mode: I would press play/pause.")
-        self._play_pause()
+        self.pc.press_media_key(windows.PLAY_PAUSE)
         return Result("Pressed play/pause.")
+
+    def skip_track(self, args: dict[str, Any]) -> Result:
+        direction = _one_line(args.get("direction")).casefold()
+        if direction not in ("next", "previous"):
+            raise ActionError("I can skip to the next or the previous track.")
+        if self.dry_run:
+            return Result(f"Test mode: I would skip to the {direction} track.")
+        self.pc.press_media_key(windows.NEXT_TRACK if direction == "next" else windows.PREVIOUS_TRACK)
+        return Result(f"{direction.capitalize()} track.")
+
+    def set_volume(self, args: dict[str, Any]) -> Result:
+        change = _one_line(args.get("change")).casefold()
+        level = None
+        if args.get("level") not in (None, ""):
+            level = _whole_number(args["level"], "volume")
+            if level > 100:
+                raise ActionError("The volume goes from 0 to 100.")
+        elif change not in ("up", "down", "mute", "unmute"):
+            raise ActionError("Tell me a volume from 0 to 100, or up, down, mute or unmute.")
+        if level is not None:
+            doing, options = f"set the volume to {level}", {"level": level, "mute": False if level else None}
+        elif change in ("up", "down"):
+            step = VOLUME_STEP if change == "up" else -VOLUME_STEP
+            doing, options = f"turn the volume {change}", {"change": step}
+        else:
+            doing, options = f"{change} the sound", {"mute": change == "mute"}
+        if self.dry_run:
+            return Result(f"Test mode: I would {doing}.")
+        now = self.pc.set_volume(**options)
+        return Result({"mute": "Muted.", "unmute": "Unmuted."}.get(change if level is None else "", f"Volume {now}."))
 
     def set_timer(self, args: dict[str, Any]) -> Result:
         seconds = (
@@ -273,17 +261,46 @@ class Actions:
 
         def finished() -> None:
             with self._lock:
-                self._timers.discard(timer)
+                if timer not in self._timers:
+                    return  # cancelled at the last moment
+                self._timers.remove(timer)
             self.announce(f"Your {length} timer{' for ' + label if label else ''} is done.")
 
-        timer = threading.Timer(seconds, finished)
-        timer.daemon = True
+        clock = threading.Timer(seconds, finished)
+        clock.daemon = True
+        timer = Timer(label, length, time.monotonic() + seconds, clock)
         with self._lock:
             if len(self._timers) >= MAX_TIMERS:
                 raise ActionError(f"There are already {MAX_TIMERS} timers running.")
-            self._timers.add(timer)
-        timer.start()
+            self._timers.append(timer)
+        clock.start()
         return Result(f"Timer set for {length}{', for ' + label if label else ''}.")
+
+    def check_timers(self, args: dict[str, Any]) -> Result:
+        with self._lock:
+            timers = sorted(self._timers, key=lambda timer: timer.ends)
+        if not timers:
+            return Result("There are no timers running.")
+        left = [f"{describe_duration(timer.seconds_left())} left on {timer.name()}" for timer in timers]
+        return Result(". ".join(left) + ".")
+
+    def cancel_timer(self, args: dict[str, Any]) -> Result:
+        which = [w for w in _one_line(args.get("which")).casefold().replace("-", " ").split() if w not in TIMER_WORDS]
+        with self._lock:
+            if not self._timers:
+                raise ActionError("There are no timers running.")
+            chosen = [timer for timer in self._timers if which == ["all"] or timer.matches(which)]
+            if not chosen:
+                raise ActionError(f"I can't find a timer for {' '.join(which)}.")
+            if len(chosen) > 1 and which != ["all"]:
+                names = ", ".join(timer.name() for timer in chosen)
+                raise ActionError(f"Which one? There's {names}.")
+            if not self.dry_run:
+                for timer in chosen:
+                    timer.clock.cancel()
+                    self._timers.remove(timer)
+        names = "all timers" if which == ["all"] else chosen[0].name()
+        return Result(f"Test mode: I would cancel {names}." if self.dry_run else f"Cancelled {names}.")
 
     def find_files(self, args: dict[str, Any]) -> Result:
         """Match file names only. File contents are never opened."""
@@ -337,12 +354,20 @@ class Actions:
             raise ActionError("I couldn't write to your notes file.") from exc
         return Result("Noted.", text)
 
+    def type_text(self, text: str) -> Result:
+        """For dictation. The model can't ask for this: it only ever gets the user's own words."""
+        text = _one_line(text)
+        if self.dry_run:
+            return Result(f"Test mode: I would type: {text}")
+        self.pc.type_text(text + " ")
+        return Result("Typed.", text)
+
     def timers_running(self) -> int:
         with self._lock:
             return len(self._timers)
 
 
-def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
+def tool_definitions(app_names: list[str], modes: list[str]) -> list[dict[str, Any]]:
     """What the model is told it can ask for."""
 
     def tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -350,6 +375,7 @@ def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
         return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
 
     number = {"type": "integer", "minimum": 0}
+    mode = {"mode": {"type": "string", "enum": modes}}
     return [
         tool(
             "open_app",
@@ -369,6 +395,28 @@ def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
             {"app": {"type": "string", "enum": app_names}},
             ["app"],
         ),
+        tool(
+            "show_app",
+            "Switch to one of the approved apps: bring its window to the front.",
+            {"app": {"type": "string", "enum": app_names}},
+            ["app"],
+        ),
+        *([tool("start_mode", "Start one of the user's modes, such as gaming mode.", mode, ["mode"])] if modes else []),
+        tool(
+            "skip_track",
+            "Skip to the next or previous song.",
+            {"direction": {"type": "string", "enum": ["next", "previous"]}},
+            ["direction"],
+        ),
+        tool(
+            "set_volume",
+            "Change the PC's volume. Give either level or change.",
+            {
+                "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                "change": {"type": "string", "enum": ["up", "down", "mute", "unmute"]},
+            },
+            [],
+        ),
         tool("play_pause_media", "Press the play/pause key: plays, pauses or resumes whatever is playing.", {}, []),
         tool(
             "set_timer",
@@ -379,6 +427,13 @@ def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
                 "seconds": number,
                 "label": {"type": "string", "description": "What it is for, only if the user said"},
             },
+            [],
+        ),
+        tool("check_timers", "Say how long is left on the timers.", {}, []),
+        tool(
+            "cancel_timer",
+            "Cancel a timer.",
+            {"which": {"type": "string", "description": "Its label or length, or all. Empty if the user didn't say"}},
             [],
         ),
         tool(
@@ -392,5 +447,11 @@ def tool_definitions(app_names: list[str]) -> list[dict[str, Any]]:
             "Add a line to the user's notes file.",
             {"text": {"type": "string", "description": "The note, in the user's words"}},
             ["text"],
+        ),
+            tool(
+            NOT_SUPPORTED,
+            "Use this when the user asks you to do something that no other tool can do.",
+            {"request": {"type": "string", "description": "What they wanted, in a few words"}},
+            ["request"],
         ),
     ]

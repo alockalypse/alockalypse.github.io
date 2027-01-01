@@ -19,6 +19,8 @@ pub enum State {
     Listening,
     /// It heard just the trigger word and is waiting for the request.
     Awake,
+    /// Typing what is said, until told to stop.
+    Dictating,
     Thinking,
     /// The assistant isn't running. Only this app sets it.
     #[serde(skip)]
@@ -32,6 +34,7 @@ pub enum Event {
         shortcut: String,
         speak: bool,
         wake_word: String,
+        missed_file: PathBuf,
     },
     /// How loud the microphone is, from 0 to 1.
     Level {
@@ -215,11 +218,14 @@ mod tests {
     #[test]
     fn understands_every_event() {
         assert_eq!(
-            parse(r#"{"event": "ready", "shortcut": "f9", "speak": true, "wake_word": "Vesper"}"#),
+            parse(
+                r#"{"event": "ready", "shortcut": "f9", "speak": true, "wake_word": "Vesper", "missed_file": "m.txt"}"#
+            ),
             Some(Event::Ready {
                 shortcut: "f9".into(),
                 speak: true,
-                wake_word: "Vesper".into()
+                wake_word: "Vesper".into(),
+                missed_file: "m.txt".into()
             })
         );
         assert_eq!(

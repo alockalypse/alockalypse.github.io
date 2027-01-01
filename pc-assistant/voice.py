@@ -76,8 +76,9 @@ def load_whisper(name: str, *, offline: bool) -> Any:
 class PhraseCutter:
     """Turns a stream of sound into separate phrases, each ending with a short silence."""
 
-    def __init__(self, has_speech: Callable[[Any], bool]):
-        self._has_speech = has_speech
+    def __init__(self, has_speech: Callable[[Any], bool], keep_long: Callable[[], bool] = lambda: False):
+        """Phrases that are too long are dropped, or cut into pieces while keep_long() is true."""
+        self._has_speech, self._keep_long = has_speech, keep_long
         self.reset()
 
     def reset(self) -> None:
@@ -107,6 +108,11 @@ class PhraseCutter:
             self.reset()
             return phrase
         elif len(self._blocks) * BLOCK > MAX_PHRASE_SECONDS * SAMPLE_RATE:
+            if self._keep_long():
+                phrase = numpy.concatenate(self._blocks)
+                self.reset()
+                self.hearing = True
+                return phrase
             self._too_long = True
             del self._blocks[: -3 * CHECK_BLOCKS]
         return None
@@ -173,6 +179,7 @@ class Listener:
         self._whisper = load_whisper(whisper_model, offline=True)
         self._whisper_lock = threading.Lock()
         self.hearing = False  # someone is part-way through a phrase
+        self.keep_long_phrases = False  # for dictation
         self.level = 0.0  # how loud the microphone is right now, from 0 to 1
 
     def _measure(self, sound: Any) -> Any:
@@ -216,7 +223,9 @@ class Listener:
         from faster_whisper.vad import get_vad_model
 
         detector = get_vad_model()
-        cutter = PhraseCutter(lambda sound: bool((detector(sound)[-CHECK_BLOCKS:] > 0.5).any()))
+        cutter = PhraseCutter(
+            lambda sound: bool((detector(sound)[-CHECK_BLOCKS:] > 0.5).any()), lambda: self.keep_long_phrases
+        )
         blocks: queue.Queue[Any] = queue.Queue()
         try:
             with self._sd.InputStream(

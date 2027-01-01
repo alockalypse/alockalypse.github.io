@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 import app_bridge  # noqa: E402
 import assistant  # noqa: E402
 import voice  # noqa: E402
+import windows  # noqa: E402
 from actions import ActionError, Actions, describe_duration  # noqa: E402
 
 
@@ -85,20 +86,24 @@ class Case(unittest.TestCase):
             "programs": {"spotify": "Spotify.exe"},
             "search_folders": [str(self.files)],
             "notes_file": str(self.folder / "notes.txt"),
+            "missed_file": str(self.folder / "missed.txt"),
+            "modes": {"Gaming": {"open": ["spotify"], "minimise": ["spotify"], "close": ["vs code"]}},
         }
         self.closed, self.minimised = [], []
         self.opened, self.presses, self.announced, self.said = [], [], [], []
         self.actions = self.make_actions()
 
     def make_actions(self, **extra):
-        options = {
-            "list_apps": lambda: {"Spotify": "spotify-id", "Steam": "steam-id"},
-            "launch": self.opened.append,
-            "close": lambda program: self.closed.append(program) or 1,
-            "minimise": lambda program: self.minimised.append(program) or 1,
-            "play_pause": lambda: self.presses.append(1),
-        }
-        return Actions(self.settings, self.announced.append, **(options | extra))
+        pc = mock.Mock(wraps=None)
+        pc.start_menu_apps.return_value = {"Spotify": "spotify-id", "Steam": "steam-id"}
+        pc.launch_app_id.side_effect = self.opened.append
+        pc.press_media_key.side_effect = self.presses.append
+        pc.close_windows.side_effect = lambda program: self.closed.append(program) or 1
+        pc.minimise_windows.side_effect = lambda program: self.minimised.append(program) or 1
+        pc.show_window.return_value = True
+        pc.set_volume.return_value = 40
+        pc.front_window.return_value = 7
+        return Actions(self.settings, self.announced.append, pc=pc, **extra)
 
 
 class ActionTests(Case):
@@ -110,7 +115,21 @@ class ActionTests(Case):
     def test_only_these_actions(self):
         self.assertEqual(
             set(self.actions.table),
-            {"open_app", "close_app", "minimise_app", "play_pause_media", "set_timer", "find_files", "add_note"},
+            {
+                "open_app",
+                "close_app",
+                "minimise_app",
+                "show_app",
+                "start_mode",
+                "play_pause_media",
+                "skip_track",
+                "set_volume",
+                "set_timer",
+                "check_timers",
+                "cancel_timer",
+                "find_files",
+                "add_note",
+            },
         )
         for name in ("delete_file", "run", "__init__", None, ["open_app"]):
             self.refused(name, {})
@@ -134,11 +153,71 @@ class ActionTests(Case):
         self.assertEqual((self.closed, self.minimised), (["Spotify.exe"], ["Spotify.exe"]))
 
     def test_closing_an_app_that_is_not_open(self):
-        actions = self.make_actions(close=lambda program: 0)
+        actions = self.make_actions()
+        actions.pc.close_windows.side_effect = lambda program: 0
         self.assertIn("can't find an open Spotify", self.refused("close_app", {"app": "spotify"}, actions))
 
+    def test_switching_to_an_app(self):
+        self.assertEqual(self.actions.run("show_app", {"app": "spotify"}).spoken, "Here's Spotify.")
+        self.assertEqual(self.opened, [])
+        self.actions.pc.show_window.return_value = False  # closed, or in the tray
+        self.assertEqual(self.actions.run("show_app", {"app": "spotify"}).spoken, "Opening Spotify.")
+        self.refused("show_app", {"app": "steam"})
+
+    def test_modes(self):
+        self.assertEqual(self.actions.run("start_mode", {"mode": "gaming mode"}).spoken, "Gaming mode is on.")
+        self.assertEqual((self.opened, self.minimised), (["spotify-id"], ["Spotify.exe"]))
+        self.assertIn("no party mode", self.refused("start_mode", {"mode": "party"}))
+        self.actions.pc.start_menu_apps.return_value = {}
+        self.actions._installed = None
+        self.assertIn("can't find Spotify", self.refused("start_mode", {"mode": "gaming"}))
+
+    def test_tracks_and_volume(self):
+        self.actions.run("skip_track", {"direction": "next"})
+        self.actions.run("skip_track", {"direction": "previous"})
+        self.assertEqual(self.presses, [windows.NEXT_TRACK, windows.PREVIOUS_TRACK])
+        self.refused("skip_track", {"direction": "sideways"})
+        volume = self.actions.pc.set_volume
+        for args, sent, spoken in (
+            ({"level": 40}, {"level": 40, "mute": False}, "Volume 40."),
+            ({"level": "40"}, {"level": 40, "mute": False}, "Volume 40."),
+            ({"level": 0}, {"level": 0, "mute": None}, "Volume 40."),
+            ({"change": "up"}, {"change": 10}, "Volume 40."),
+            ({"change": "down"}, {"change": -10}, "Volume 40."),
+            ({"change": "mute"}, {"mute": True}, "Muted."),
+            ({"change": "unmute"}, {"mute": False}, "Unmuted."),
+        ):
+            self.assertEqual(self.actions.run("set_volume", args).spoken, spoken)
+            self.assertEqual(volume.call_args.kwargs, sent)
+        for args in ({}, {"level": 101}, {"level": -1}, {"change": "louder"}):
+            self.refused("set_volume", args)
+
+    def test_checking_and_cancelling_timers(self):
+        run = self.actions.run
+        self.assertIn("no timers", run("check_timers", {}).spoken)
+        self.refused("cancel_timer", {})
+        run("set_timer", {"minutes": 10, "label": "pasta"})
+        run("set_timer", {"minutes": 1})
+        self.assertEqual(
+            run("check_timers", {}).spoken, "1 minute left on the 1 minute timer. 10 minutes left on the pasta timer."
+        )
+        self.assertIn("Which one?", self.refused("cancel_timer", {}))
+        self.assertIn("can't find", self.refused("cancel_timer", {"which": "pizza"}))
+        self.assertEqual(run("cancel_timer", {"which": "the 1-minute timer"}).spoken, "Cancelled the 1 minute timer.")
+        self.assertEqual(run("cancel_timer", {}).spoken, "Cancelled the pasta timer.")
+        run("set_timer", {"minutes": 2})
+        run("set_timer", {"minutes": 3})
+        self.assertEqual(run("cancel_timer", {"which": "all timers"}).spoken, "Cancelled all timers.")
+        self.assertEqual(self.actions.timers_running(), 0)
+
+    def test_typed_text_has_no_enter_key(self):
+        keys = windows.text_as_keys("h\u00e9\r\n\t\U0001f600")
+        self.assertEqual([k.keyboard.scan for k in keys[::2]], [ord("h"), 0xE9, 0xD83D, 0xDE00])
+        self.assertTrue(all(k.keyboard.key == 0 for k in keys))
+
     def test_launch_failure_is_reported(self):
-        actions = self.make_actions(launch=mock.Mock(side_effect=OSError))
+        actions = self.make_actions()
+        actions.pc.launch_app_id.side_effect = OSError
         self.assertIn("couldn't open Spotify", self.refused("open_app", {"app": "spotify"}, actions))
 
     def test_timer(self):
@@ -189,12 +268,18 @@ class ActionTests(Case):
             ("open_app", {"app": "spotify"}),
             ("close_app", {"app": "spotify"}),
             ("minimise_app", {"app": "spotify"}),
+            ("show_app", {"app": "spotify"}),
+            ("start_mode", {"mode": "gaming"}),
             ("play_pause_media", {}),
+            ("skip_track", {"direction": "next"}),
+            ("set_volume", {"level": 30}),
             ("set_timer", {"minutes": 1}),
             ("find_files", {"words": "x"}),
             ("add_note", {"text": "x"}),
         ):
             self.assertTrue(actions.run(name, args).spoken.startswith("Test mode:"))
+        self.assertTrue(actions.type_text("hi").spoken.startswith("Test mode:"))
+        self.assertEqual(actions.pc.mock_calls, [])
         self.assertEqual((self.closed, self.minimised), ([], []))
         self.assertEqual((self.opened, self.presses, actions.timers_running()), ([], [], 0))
         self.assertFalse((self.folder / "notes.txt").exists())
@@ -215,7 +300,7 @@ class ConversationTests(Case):
         self.assertEqual(self.said, [("Opening Spotify.", "")])
         sent = self.model.requests[0]
         self.assertEqual((sent["model"], sent["stream"], sent["think"]), ("stand-in", False, False))
-        self.assertEqual(len(sent["tools"]), 7)
+        self.assertEqual(len(sent["tools"]), 14)
 
     def test_several_actions_without_repeats(self):
         self.model.reply("", call("play_pause_media"), call("play_pause_media"), call("add_note", text="hi"))
@@ -239,6 +324,34 @@ class ConversationTests(Case):
         self.assistant.handle("delete x")
         self.assertEqual(len(self.said), 2)
         self.assertFalse((self.folder / "notes.txt").exists())
+
+    def missed(self):
+        path = self.folder / "missed.txt"
+        return [line.split(" | ")[1:] for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_missed_requests_are_listed(self):
+        self.model.reply("", call("not_supported", request="scroll"))
+        self.model.reply("I can\u2019t do that.")
+        self.model.reply("", call("open_app", app="notepad"))
+        self.model.reply("Paris.")
+        self.model.reply("", call("add_note", text="x"))
+        for text in ("scroll\n down", "email Sam", "open notepad", "capital of France?", "note x"):
+            self.assistant.handle(text)
+        self.assertEqual(
+            self.missed(),
+            [
+                ["scroll down", "no action for this"],
+                ["email Sam", "no action for this"],
+                ["open notepad", "notepad isn't on your approved list."],
+            ],
+        )
+        self.assertIn("list of missed", self.said[0][1])
+
+    def test_missed_requests_in_test_mode(self):
+        self.actions.dry_run = True
+        self.model.reply("", call("not_supported", request="scroll"))
+        self.assistant.handle("scroll")
+        self.assertEqual(self.missed(), [])
 
     def test_fault_in_an_action_does_not_stop_it(self):
         self.actions.table["play_pause_media"] = mock.Mock(side_effect=RuntimeError("boom"))
@@ -298,6 +411,7 @@ class ConversationTests(Case):
         text = (ROOT / "settings.toml").read_text(encoding="utf-8")
         text = text.replace("http://127.0.0.1:11434", self.model.url)
         text = text.replace("~/assistant-notes.txt", str(self.folder / "notes.txt"))
+        text = text.replace("~/vesper-missed.txt", str(self.folder / "missed.txt"))
         path = self.folder / "settings.toml"
         path.write_text(text, encoding="utf-8")
         command = [sys.executable, str(ROOT / "assistant.py"), "--settings", str(path), *options]
@@ -360,6 +474,8 @@ class SettingsTests(Case):
             ("push_to_talk = false", 'push_to_talk = "no"', "push_to_talk"),
             ("speed = 1.0", "speed = true", "speed"),
             ('wake_word = "Vesper"', 'wake_word = "hey you"', "one word"),
+            ('open = ["steam", "discord"]', 'open = ["word"]', "isn't under"),
+            ('open = ["steam", "discord"]', 'delete = ["steam"]', "can have"),
             ("model =", "extra = 1\nmodel =", "extra"),
         ):
             with self.assertRaisesRegex(assistant.SetupError, expected):
@@ -396,6 +512,7 @@ class AppTests(Case):
         self.bridge = app_bridge.Bridge(
             self.settings, assistant.Ollama(self.model.url, "stand-in"), lambda **event: self.events.put(event)
         )
+        self.bridge.actions.pc = self.actions.pc
 
     def record(self, keep_going):
         self.recording.set()
@@ -515,6 +632,48 @@ class AppTests(Case):
             self.assertEqual(self.wait_for("you")["text"], "say hello")
             self.wait_for("state", state="idle")
 
+    def test_dictating_one_phrase(self):
+        self.start_waking()
+        with mock.patch.object(self.bridge.ollama, "warm_up"):
+            self.phrases.put("Vesper, type see you at eight.")
+            self.wait_for("reply", text="Typed.")
+        self.bridge.actions.pc.type_text.assert_called_once_with("see you at eight. ")
+        self.assertEqual(self.model.requests[1:], [])  # the model never saw it
+
+    def dictate(self):
+        """Starts without the trigger word switched on, as from the shortcut."""
+        self.start()
+        self.bridge._spoken("Dictate.")
+        self.wait_for("state", state="dictating")
+        return self.bridge.actions.pc.type_text
+
+    def test_dictating_until_told_to_stop(self):
+        typed = self.dictate()
+        for phrase in ("Hello there.", "Vesper is great.", "Bye. Stop dictating."):
+            self.phrases.put(phrase)
+        self.wait_for("state", state="idle")
+        self.assertEqual([c.args[0] for c in typed.mock_calls], ["Hello there. ", "Vesper is great. ", "Bye "])
+        self.assertIsNone(self.bridge._wake_stop)  # the microphone is closed again
+
+    def test_dictating_stops_when_the_window_changes(self):
+        typed = self.dictate()
+        self.bridge.actions.pc.front_window.return_value = 8
+        self.phrases.put("secret")
+        self.assertIn("changed window", self.wait_for("problem")["text"])
+        self.wait_for("state", state="idle")
+        typed.assert_not_called()
+
+    def test_the_shortcut_ends_dictation(self):
+        self.dictate()
+        self.bridge.command({"do": "mic"})
+        self.wait_for("state", state="idle")
+        self.listener.record_while.assert_not_called()
+
+    def test_dictation_ends_by_itself(self):
+        with mock.patch.object(app_bridge, "DICTATION_SECONDS", 0.1):
+            self.dictate()
+            self.wait_for("state", state="idle")
+
     def test_it_stops_waiting_for_a_request(self):
         with (
             mock.patch.object(app_bridge, "AWAKE_SECONDS", 0.1),
@@ -574,9 +733,9 @@ class AppTests(Case):
 
 
 class VoiceTests(Case):
-    def cut(self, pattern):
+    def cut(self, pattern, **options):
         """Feed in checks' worth of sound: # is speech, . is quiet. Returns phrase lengths in checks."""
-        cutter = voice.PhraseCutter(lambda sound: bool(sound[-1]))
+        cutter = voice.PhraseCutter(lambda sound: bool(sound[-1]), **options)
         lengths = []
         for mark in pattern:
             for _ in range(voice.CHECK_BLOCKS):
@@ -591,6 +750,8 @@ class VoiceTests(Case):
         self.assertEqual(self.cut(".....##....."), [2 + 2 + 3])  # a little before, and the closing silence
         self.assertEqual(self.cut("...##.##......#...."), [2 + 5 + 3, 2 + 1 + 3])
         self.assertEqual(self.cut("..." + "#" * 60 + "....##..."), [1 + 2 + 3])  # a long one is dropped
+        pieces = self.cut("..." + "#" * 60 + "...", keep_long=lambda: True)  # unless it's dictation
+        self.assertEqual(len(pieces), 2)
 
     def test_downloads_are_checked(self):
         (self.files / "a.bin").write_bytes(b"real")

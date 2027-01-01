@@ -7,8 +7,9 @@ From the app:  {"do": "text", "text": "open spotify"}     a typed request
                {"do": "mic"}                              start listening, or stop and send
                {"do": "cancel"}                           stop listening or speaking, send nothing
                {"do": "set", "speak": true, "test_mode": false, "wake": true}
-To the app:    {"event": "ready", "shortcut": "ctrl+shift+f9", "speak": false, "wake_word": "Vesper"}
-               {"event": "state", "state": "loading" | "idle" | "listening" | "awake" | "thinking"}
+To the app:    {"event": "ready", "shortcut": "ctrl+shift+f9", "speak": false, "wake_word": "Vesper",
+                "missed_file": "C:\\\\..."}
+               {"event": "state", "state": "loading" | "idle" | "listening" | "awake" | "dictating" | "thinking"}
                ("awake" is waiting for the request, after hearing just the trigger word)
                {"event": "level", "level": 0.4}           how loud you are, while listening or awake
                {"event": "wake", "on": true}              whether it is listening for the trigger word
@@ -27,13 +28,18 @@ from difflib import SequenceMatcher
 from typing import Any, Callable
 
 import voice
-from actions import Actions
+from actions import ActionError, Actions
 from assistant import Assistant, Ollama, SetupError
 
 NO_VOICE = "Voice isn't ready. To set it up, run: setup.ps1 -Voice"
 
 LEVEL_SECONDS = 0.06  # how often the app is told how loud the microphone is
 AWAKE_SECONDS = 8  # how long it waits for a request after hearing only the trigger word
+DICTATION_SECONDS = 30  # dictation ends after this long without speech
+
+# "type see you at eight", or just "dictate" to keep going until told to stop.
+DICTATE = re.compile(r"\W*(?:please\W+)?(?:type|dictate|(?:start|take) (?:dictating|dictation|typing))\b\W*(.*)", re.I | re.S)
+STOP_DICTATING = re.compile(r"(.*?)\W*\b(?:stop|end|finish) (?:dictating|dictation|typing)\W*", re.I | re.S)
 
 
 def after_wake_word(text: str, word: str) -> str | None:
@@ -77,11 +83,19 @@ class Bridge:
         self._wake_stop: threading.Event | None = None  # set it to stop listening for the trigger word
         self._wake_wanted = False
         self._awake_until = 0.0
+        self._dictating_until = 0.0
+        self._dictating_into = 0  # the window that dictation started in
         self._level_sent = 0.0
 
     def start(self) -> None:
         app = self.settings["app"]
-        self.send(event="ready", shortcut=app["shortcut"], speak=self.speak, wake_word=app["wake_word"])
+        self.send(
+            event="ready",
+            shortcut=app["shortcut"],
+            speak=self.speak,
+            wake_word=app["wake_word"],
+            missed_file=str(self.actions.missed_file),
+        )
         self._add(self._load)
         threading.Thread(target=self._work, daemon=True).start()
 
@@ -104,6 +118,7 @@ class Bridge:
                 self._switch_microphone()
             case "cancel":
                 self._hush()
+                self._stop_dictating()
                 with self._lock:
                     self._awake_until = 0.0
                     if self._recording:
@@ -124,6 +139,8 @@ class Bridge:
                     self._switch_wake_word()
 
     def _switch_microphone(self) -> None:
+        if self._stop_dictating():
+            return
         with self._lock:
             if self._recording:
                 self._recording.set()
@@ -195,63 +212,140 @@ class Bridge:
         self._show_state()
         beep(440)
 
-    # ---------- The trigger word ----------
+    # ---------- The trigger word and dictation ----------
 
     def _switch_wake_word(self) -> None:
-        with self._lock:
-            if self._wake_wanted and self.listener and self._wake_stop is None:
-                self._wake_stop = threading.Event()
-                threading.Thread(target=self._wait_for_wake_word, args=(self._wake_stop,), daemon=True).start()
-            elif self._wake_stop and not self._wake_wanted:
-                self._wake_stop.set()
-                self._wake_stop, self._awake_until = None, 0.0
-            elif self._wake_wanted and not self.listener and not self._loading:
-                self._wake_wanted = False
-                self.send(event="problem", text=NO_VOICE)
-            on = self._wake_stop is not None
-        if on or not self._wake_wanted:
-            self.send(event="wake", on=on)
+        if self._wake_wanted and not self.listener and not self._loading:
+            self._wake_wanted = False
+            self.send(event="problem", text=NO_VOICE)
+        self._open_or_close_microphone()
+        if self.listener or not self._wake_wanted:
+            self.send(event="wake", on=self._wake_wanted)
         self._show_state()
+
+    def _open_or_close_microphone(self) -> None:
+        """Keep the microphone open for as long as the trigger word or dictation needs it."""
+        with self._lock:
+            needed = self._wake_wanted or bool(self._dictating_until)
+            if needed and self.listener and self._wake_stop is None:
+                self._wake_stop = threading.Event()
+                threading.Thread(target=self._hear_phrases, args=(self._wake_stop,), daemon=True).start()
+            elif self._wake_stop and not needed:
+                self._wake_stop.set()
+                self._wake_stop = None
+            if not self._wake_wanted:
+                self._awake_until = 0.0
 
     def _ignore_sound(self) -> bool:
         # Its own voice, or a recording that was started another way.
         return self._recording is not None or bool(self.speaker and self.speaker.busy)
 
-    def _wait_for_wake_word(self, stop: threading.Event) -> None:
-        word = self.settings["app"]["wake_word"]
+    def _hear_phrases(self, stop: threading.Event) -> None:
         try:
             for phrase in self.listener.phrases(lambda: not stop.is_set(), self._ignore_sound):
                 if phrase is None:
-                    if self._awake_until:
-                        self._send_level()
-                    if self._awake_until and time.monotonic() > self._awake_until and not self.listener.hearing:
-                        self._awake_until = 0.0
-                        self._show_state()
-                    continue
-                text = self.listener.transcribe(phrase, expect=word)
-                request = after_wake_word(text, word)
-                if stop.is_set() or self._recording:
-                    continue
-                if request is None and self._awake_until:
-                    request = text
-                if request is None:
-                    continue  # not meant for us, so forget it
-                threading.Thread(target=self.ollama.warm_up, daemon=True).start()
-                if request:
-                    self._awake_until = 0.0
-                    self._add(lambda request=request: self._request(request))
-                else:
-                    self._awake_until = time.monotonic() + AWAKE_SECONDS
-                    self._show_state()
-                    beep(880)
+                    self._between_phrases()
+                elif self._dictating_until:
+                    text = self.listener.transcribe(phrase)
+                    if self._dictating_until and not stop.is_set():
+                        self._dictate(text)
+                elif self._wake_wanted:
+                    self._listen_for_wake_word(phrase, stop)
         except Exception as exc:  # such as the microphone being unplugged
             with self._lock:
                 if self._wake_stop is not stop:
                     return
-                self._wake_stop, self._wake_wanted, self._awake_until = None, False, 0.0
-            self.send(event="problem", text=f"I stopped listening for {word}: {exc}")
+                self._wake_stop, self._wake_wanted = None, False
+                self._awake_until = self._dictating_until = 0.0
+            self.send(event="problem", text=f"The microphone stopped working: {exc}")
             self.send(event="wake", on=False)
             self._show_state()
+
+    def _between_phrases(self) -> None:
+        if self._awake_until or self._dictating_until:
+            self._send_level()
+        if self.listener.hearing:
+            return
+        now = time.monotonic()
+        if self._awake_until and now > self._awake_until:
+            self._awake_until = 0.0
+            self._show_state()
+        if self._dictating_until and now > self._dictating_until:
+            self._stop_dictating()
+
+    def _listen_for_wake_word(self, phrase: Any, stop: threading.Event) -> None:
+        word = self.settings["app"]["wake_word"]
+        text = self.listener.transcribe(phrase, expect=word)
+        request = after_wake_word(text, word)
+        if stop.is_set() or self._recording:
+            return
+        if request is None and self._awake_until:
+            request = text
+        if request is None:
+            return  # not meant for us, so forget it
+        threading.Thread(target=self.ollama.warm_up, daemon=True).start()
+        if request:
+            self._awake_until = 0.0
+            self._add(lambda: self._spoken(request))
+        else:
+            self._awake_until = time.monotonic() + AWAKE_SECONDS
+            self._show_state()
+            beep(880)
+
+    def _spoken(self, text: str) -> None:
+        """A spoken request. Dictation is handled here, so the model never rewords it."""
+        found = DICTATE.fullmatch(text)
+        if not found:
+            self._request(text)
+            return
+        self.send(event="you", text=text)
+        if words := found[1].strip():
+            self._type(words)
+        else:
+            self._start_dictating()
+
+    def _type(self, text: str) -> bool:
+        try:
+            result = self.actions.type_text(text)
+        except ActionError as exc:
+            self.send(event="problem", text=str(exc), detail=text)
+            return False
+        self.send(event="reply", text=result.spoken, detail=result.detail)
+        return True
+
+    def _start_dictating(self) -> None:
+        if not self.actions.dry_run:
+            self._dictating_into = self.actions.pc.front_window()
+        self._dictating_until = time.monotonic() + DICTATION_SECONDS
+        self.listener.keep_long_phrases = True
+        self._open_or_close_microphone()
+        self._show_state()
+        beep(880)
+
+    def _stop_dictating(self) -> bool:
+        if not self._dictating_until:
+            return False
+        self._dictating_until = 0.0
+        self.listener.keep_long_phrases = False
+        self._open_or_close_microphone()
+        self._show_state()
+        beep(440)
+        return True
+
+    def _dictate(self, text: str) -> None:
+        stopping = STOP_DICTATING.fullmatch(text)
+        words = (stopping[1] if stopping else text).strip()
+        if words:
+            if not self.actions.dry_run and self.actions.pc.front_window() != self._dictating_into:
+                self.send(event="problem", text="You changed window, so I stopped typing.", detail=words)
+                self._stop_dictating()
+                return
+            if not self._type(words):
+                stopping = True
+        if stopping:
+            self._stop_dictating()
+        else:
+            self._dictating_until = time.monotonic() + DICTATION_SECONDS
 
     def _send_level(self) -> None:
         if time.monotonic() - self._level_sent >= LEVEL_SECONDS:
@@ -261,7 +355,7 @@ class Bridge:
     def _spoken_request(self, audio: Any) -> None:
         text = self.listener.transcribe(audio)
         if text:
-            self._request(text)
+            self._spoken(text)
         else:
             self.send(event="problem", text="I didn't hear anything.")
 
@@ -284,6 +378,8 @@ class Bridge:
         with self._lock:
             if self._recording:
                 state = "listening"
+            elif self._dictating_until:
+                state = "dictating"
             elif self._awake_until:
                 state = "awake"
             elif self._waiting:

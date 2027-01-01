@@ -1,5 +1,4 @@
-//! Vesper, a small window for the PC assistant: what it heard and did, a microphone
-//! button, a keyboard shortcut, a trigger word and a floating island. The last three
+//! Vesper, a slim glass bar for the PC assistant: a box to type in, what it did, a keyboard shortcut, a trigger word and a floating island. The last three
 //! can each be switched on and off.
 //!
 //! It can't do anything to the PC itself. It only passes requests to
@@ -8,23 +7,45 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod glass;
 mod island;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use bridge::{Bridge, Event, State};
 use eframe::egui::{self, Color32, RichText};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use island::Island;
+use island::{Island, Mood};
 use serde::{Deserialize, Serialize};
 
 const MAX_LINES: usize = 200;
 const PROBLEM: Color32 = Color32::from_rgb(230, 120, 80);
-const READY: Color32 = Color32::from_rgb(90, 180, 100);
-const LISTENING: Color32 = Color32::from_rgb(200, 50, 50);
+const BRIGHT: Color32 = Color32::from_rgb(238, 246, 250);
+const FAINT: Color32 = Color32::from_rgb(168, 182, 194);
+
+const WIDTH: f32 = 640.0;
+const BAR: f32 = 54.0;
+const MAX_BELOW: f32 = 260.0;
+/// How long the latest reply stays under the bar.
+const FRESH: Duration = Duration::from_secs(15);
+
+/// What has been opened under the bar.
+#[derive(Clone, Copy, PartialEq)]
+enum Below {
+    Nothing,
+    Options,
+    Replies,
+}
+
+impl Below {
+    fn toggled(self, other: Self) -> Self {
+        if self == other { Self::Nothing } else { other }
+    }
+}
 
 /// Choices made in the window, kept for next time in app-state.json.
 #[derive(Serialize, Deserialize)]
@@ -85,8 +106,15 @@ struct App {
     /// Whether it is really listening for the trigger word, as opposed to being asked to.
     waking: bool,
     wake_word: String,
+    missed_file: PathBuf,
     island: Island,
     lines: Vec<Line>,
+    /// The latest reply shows under the bar until then.
+    fresh_until: Option<Instant>,
+    below: Below,
+    height: f32,
+    /// Windows blurs what is behind the window, so the glass can be clearer.
+    blurred: bool,
     typed: String,
     shortcut_name: String,
     shortcut: Option<HotKey>, // set while it is registered with Windows
@@ -94,7 +122,7 @@ struct App {
 }
 
 impl App {
-    fn new(context: &egui::Context, folder: PathBuf) -> Self {
+    fn new(context: &egui::Context, folder: PathBuf, blurred: bool) -> Self {
         let choices = Choices::load(&folder.join("app-state.json"));
         let mut app = Self {
             folder,
@@ -105,8 +133,13 @@ impl App {
             test_mode: false,
             waking: false,
             wake_word: "Vesper".into(),
+            missed_file: PathBuf::new(),
             island: Island::default(),
             lines: Vec::new(),
+            fresh_until: None,
+            below: Below::Nothing,
+            height: BAR,
+            blurred,
             typed: String::new(),
             shortcut_name: String::new(),
             shortcut: None,
@@ -147,6 +180,7 @@ impl App {
             self.lines.remove(0);
         }
         self.lines.push(Line { who, text, detail });
+        self.fresh_until = Some(Instant::now() + FRESH);
     }
 
     fn handle_events(&mut self) {
@@ -156,7 +190,9 @@ impl App {
                     shortcut,
                     speak,
                     wake_word,
+                    missed_file,
                 } => {
+                    self.missed_file = missed_file;
                     self.wake_word = wake_word;
                     self.shortcut_name = shortcut;
                     self.speak = self.choices.speak.unwrap_or(speak);
@@ -227,15 +263,12 @@ impl App {
         }
     }
 
-    fn open_settings(&mut self) {
+    fn open_file(&mut self, file: PathBuf) {
         let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
-        if let Err(error) = Command::new(editor)
-            .arg(self.folder.join("settings.toml"))
-            .spawn()
-        {
+        if let Err(error) = Command::new(editor).arg(&file).spawn() {
             self.add(
                 Who::Problem,
-                format!("I couldn't open settings.toml: {error}"),
+                format!("I couldn't open {}: {error}", file.display()),
                 String::new(),
             );
         }
@@ -243,40 +276,103 @@ impl App {
 
     // ---------- The window ----------
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    /// The bar itself: the ring, the box to type in, and two buttons.
+    fn bar(&mut self, ui: &mut egui::Ui) {
+        let sender = self.bridge.as_ref().map(|bridge| bridge.sender.clone());
+        ui.add_space(12.0);
+        if self.ring_button(ui).clicked() {
+            match &sender {
+                Some(sender) => sender.microphone(),
+                None => self.start(&ui.ctx().clone()),
+            }
+        }
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let (colour, words) = match self.state {
-                State::Loading => (Color32::GOLD, "Loading, this can take a minute or two..."),
-                State::Idle => (READY, "Ready"),
-                State::Listening => (LISTENING, "Listening..."),
-                State::Awake => (LISTENING, "Yes? Say your request"),
-                State::Thinking => (Color32::GOLD, "Thinking..."),
-                State::Stopped => (Color32::GRAY, "Not running"),
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(12.0);
+            if icon_button(
+                ui,
+                "Options",
+                self.below == Below::Options,
+                |painter, centre, colour| {
+                    for step in [-6.0, 0.0, 6.0] {
+                        painter.circle_filled(centre + egui::vec2(step, 0.0), 2.0, colour);
+                    }
+                },
+            ) {
+                self.below = self.below.toggled(Below::Options);
+            }
+            if icon_button(
+                ui,
+                "Replies",
+                self.below == Below::Replies,
+                |painter, centre, colour| {
+                    let points = [(-5.0, -2.5), (0.0, 2.5), (5.0, -2.5)];
+                    let points = points.map(|(x, y)| centre + egui::vec2(x, y)).to_vec();
+                    painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, colour)));
+                },
+            ) {
+                self.below = self.below.toggled(Below::Replies);
+            }
+            let hint = match self.state {
+                State::Loading => "Loading, this can take a minute or two...",
+                State::Idle if self.waking => "Ask me anything, or say my name",
+                State::Idle => "Ask me anything",
+                State::Listening => "Listening... click the ring to send",
+                State::Awake => "Yes?",
+                State::Dictating => "Typing what you say. Say \"stop dictating\" to end",
+                State::Thinking => "Thinking...",
+                State::Stopped => "Not running. Click the ring to start",
             };
-            let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 5.0, colour);
-            ui.label(RichText::new(words).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.bridge.is_some() { "Restart" } else { "Start" };
-                if ui
-                    .button(label)
-                    .on_hover_text("Also picks up changes to the settings")
-                    .clicked()
-                {
-                    let context = ui.ctx().clone();
-                    self.start(&context);
+            let field = egui::TextEdit::singleline(&mut self.typed)
+                .hint_text(RichText::new(hint).color(FAINT).size(18.0))
+                .font(egui::FontId::proportional(18.0))
+                .text_color(BRIGHT)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY);
+            let field = ui.add(field);
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter && !self.typed.trim().is_empty() {
+                if let Some(sender) = &sender {
+                    sender.text(self.typed.trim());
+                    self.typed.clear();
                 }
-                if ui
-                    .button("Settings")
-                    .on_hover_text("Opens settings.toml")
-                    .clicked()
-                {
-                    self.open_settings();
-                }
-            });
+                field.request_focus();
+            }
         });
+    }
+
+    /// The same ring as the island. It shows what Vesper is doing, and starts and stops listening.
+    fn ring_button(&self, ui: &mut egui::Ui) -> egui::Response {
+        let (area, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+        let name = match self.state {
+            State::Stopped => "Start",
+            State::Listening | State::Dictating => "Stop listening",
+            _ => "Listen",
+        };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let mood = match self.state {
+            State::Idle | State::Stopped => Mood::Quiet,
+            State::Listening | State::Awake | State::Dictating => Mood::Listening,
+            State::Loading | State::Thinking => Mood::Thinking,
+        };
+        if mood != Mood::Quiet {
+            ui.ctx().request_repaint_after(island::FRAME);
+        }
+        let time = ui.input(|input| input.time) as f32;
+        let size = if response.hovered() { 18.0 } else { 17.0 };
+        island::ring(ui.painter(), area.center(), size, mood, self.island.level(), time);
+        response
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            let wake = format!("Listen for \"{}\" (keeps the microphone open)", self.wake_word);
+            if ui.checkbox(&mut self.choices.wake_on, wake).changed() {
+                if let Some(bridge) = &self.bridge {
+                    bridge.sender.wake(self.choices.wake_on);
+                }
+                self.save_choices();
+            }
             let label = if self.shortcut_name.is_empty() {
                 "Shortcut".to_owned()
             } else {
@@ -290,18 +386,8 @@ impl App {
                 }
                 self.save_choices();
             }
-            let wake = ui
-                .checkbox(
-                    &mut self.choices.wake_on,
-                    format!("Listen for \"{}\"", self.wake_word),
-                )
-                .on_hover_text("Keeps the microphone open. Sound stays on this PC and isn't saved.");
-            if wake.changed() {
-                if let Some(bridge) = &self.bridge {
-                    bridge.sender.wake(self.choices.wake_on);
-                }
-                self.save_choices();
-            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut self.speak, "Speak replies").changed() {
                 self.choices.speak = Some(self.speak);
                 if let Some(bridge) = &self.bridge {
@@ -309,15 +395,13 @@ impl App {
                 }
                 self.save_choices();
             }
-            let island = ui
+            if ui
                 .checkbox(&mut self.choices.island_on, "Floating island")
-                .on_hover_text("Shows what it's doing on top of other windows");
-            if island.changed() {
+                .changed()
+            {
                 self.save_choices();
             }
-            let test_mode = ui
-                .checkbox(&mut self.test_mode, "Test mode")
-                .on_hover_text("Says what it would do, without doing it");
+            let test_mode = ui.checkbox(&mut self.test_mode, "Test mode (only says what it would do)");
             if test_mode.changed()
                 && let Some(bridge) = &self.bridge
             {
@@ -325,69 +409,108 @@ impl App {
             }
         });
         ui.add_space(4.0);
-    }
-
-    fn input(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        let Some(sender) = self.bridge.as_ref().map(|bridge| bridge.sender.clone()) else {
-            ui.label("Press Start to run the assistant.");
-            ui.add_space(6.0);
-            return;
-        };
         ui.horizontal(|ui| {
-            let listening = self.state == State::Listening;
-            let button = if listening {
-                egui::Button::new(RichText::new("Stop and send").color(Color32::WHITE)).fill(LISTENING)
-            } else {
-                egui::Button::new("Listen")
-            };
-            if ui.add(button).clicked() {
-                sender.microphone();
+            if ui.button("Settings file").clicked() {
+                self.open_file(self.folder.join("settings.toml"));
             }
-            if listening && ui.button("Cancel").clicked() {
-                sender.cancel();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let send = ui.button("Send").clicked();
-                let field = egui::TextEdit::singleline(&mut self.typed)
-                    .hint_text("Type a request")
-                    .desired_width(f32::INFINITY);
-                let field = ui.add(field);
-                let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if (send || enter) && !self.typed.trim().is_empty() {
-                    sender.text(self.typed.trim());
-                    self.typed.clear();
-                    field.request_focus();
+            if ui.button("Missed requests").clicked() {
+                if self.missed_file.is_file() {
+                    self.open_file(self.missed_file.clone());
+                } else {
+                    let text = "It hasn't missed any requests yet.";
+                    self.add(Who::Assistant, text.into(), String::new());
+                    self.below = Below::Replies;
                 }
-            });
+            }
+            if ui
+                .button(if self.bridge.is_some() { "Restart" } else { "Start" })
+                .clicked()
+            {
+                self.start(&ui.ctx().clone());
+            }
+            if ui.button("Minimise").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if ui.button("Close Vesper").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         });
-        ui.add_space(6.0);
     }
 
-    fn conversation(&self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if self.lines.is_empty() {
-                    ui.weak(
-                        "Try \"open Spotify\", \"set a 10 minute timer\" or \"make a note to buy milk\".",
-                    );
-                }
-                for line in &self.lines {
-                    let text = match line.who {
-                        Who::You => RichText::new(format!("You: {}", line.text)).strong(),
-                        Who::Assistant => RichText::new(&line.text),
-                        Who::Problem => RichText::new(&line.text).color(PROBLEM),
-                    };
-                    ui.label(text);
-                    if !line.detail.is_empty() {
-                        ui.label(RichText::new(&line.detail).small().weak());
-                    }
-                    ui.add_space(4.0);
-                }
-            });
+    /// Everything said so far, or just the latest request and its replies.
+    fn replies(&self, ui: &mut egui::Ui, all: bool) {
+        let latest = self
+            .lines
+            .iter()
+            .rposition(|line| matches!(line.who, Who::You))
+            .unwrap_or(0);
+        let lines = if all {
+            &self.lines[..]
+        } else {
+            &self.lines[latest..]
+        };
+        if lines.is_empty() {
+            ui.label("Try \"open Spotify\", \"turn it down\" or \"set a 10 minute timer\".");
+        }
+        for line in lines {
+            let text = match line.who {
+                Who::You => RichText::new(&line.text).color(FAINT),
+                Who::Assistant => RichText::new(&line.text).color(BRIGHT).size(15.0),
+                Who::Problem => RichText::new(&line.text).color(PROBLEM).size(15.0),
+            };
+            ui.label(text);
+            if !line.detail.is_empty() {
+                ui.label(RichText::new(&line.detail).small().color(FAINT));
+            }
+            ui.add_space(2.0);
+        }
     }
+
+    /// What is under the bar at the moment, if anything. Returns its height.
+    fn under_bar(&mut self, ui: &mut egui::Ui) -> f32 {
+        let now = Instant::now();
+        let fresh = self.fresh_until.filter(|until| *until > now);
+        if self.below == Below::Nothing {
+            let Some(until) = fresh else { return 0.0 };
+            ui.ctx().request_repaint_after(until - now);
+        }
+        let inside = ui
+            .max_rect()
+            .with_min_y(ui.max_rect().top() + BAR)
+            .shrink2(egui::vec2(18.0, 10.0));
+        let mut height = 0.0;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| {
+            let shown = egui::ScrollArea::vertical()
+                .max_height(MAX_BELOW)
+                .min_scrolled_height(MAX_BELOW)
+                .stick_to_bottom(true)
+                .auto_shrink([false, true])
+                .show(ui, |ui| match self.below {
+                    Below::Options => self.options(ui),
+                    Below::Replies => self.replies(ui, true),
+                    Below::Nothing => self.replies(ui, false),
+                });
+            height = shown.content_size.y.min(MAX_BELOW) + 20.0;
+        });
+        height
+    }
+}
+
+/// A button with a drawn icon. Its name is for screen readers.
+fn icon_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    on: bool,
+    draw: impl Fn(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let (area, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    if on || response.hovered() {
+        ui.painter()
+            .rect_filled(area, 8.0, Color32::from_white_alpha(if on { 36 } else { 20 }));
+    }
+    draw(ui.painter(), area.center(), BRIGHT);
+    response.clicked()
 }
 
 impl eframe::App for App {
@@ -398,13 +521,32 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
-        egui::Panel::bottom("input").show(ui, |ui| self.input(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.conversation(ui));
+        let window = ui.max_rect();
+        glass::panel(ui.painter(), window, glass::CORNER, self.blurred);
+        // Drag it by any empty part.
+        let background = ui.interact(window, ui.scope_id().with("background"), egui::Sense::drag());
+        if background.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), BAR));
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(layout), |ui| {
+            self.bar(ui)
+        });
+        let height = BAR + self.under_bar(ui);
+        if height > BAR {
+            glass::divider(ui.painter(), window, BAR);
+        }
+        // Grow and shrink to fit.
+        if (height - self.height).abs() > 0.5 {
+            self.height = height;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIDTH, height)));
+        }
         self.island.show(ui.ctx());
     }
 
-    /// Clear, so that only the pill of the island can be seen.
+    /// Clear, so that what is behind the glass can be seen.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -418,10 +560,12 @@ fn main() -> eframe::Result {
     let here = std::env::current_exe().unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 440.0])
-            .with_min_inner_size([420.0, 260.0])
+            .with_inner_size([WIDTH, BAR])
+            .with_decorations(false)
+            .with_resizable(false)
             // The island can only be see-through if the main window allows it too.
             .with_transparent(true),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native(
@@ -430,7 +574,9 @@ fn main() -> eframe::Result {
         Box::new(move |creation| {
             let folder = bridge::find_folder(&here)
                 .ok_or("Keep this program inside the pc-assistant folder, next to assistant.py.")?;
-            Ok(Box::new(App::new(&creation.egui_ctx, folder)))
+            glass::style(&creation.egui_ctx);
+            let blurred = glass::blur(creation);
+            Ok(Box::new(App::new(&creation.egui_ctx, folder, blurred)))
         }),
     )
 }

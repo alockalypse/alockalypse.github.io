@@ -1,4 +1,4 @@
-"""A small assistant for a Windows PC. It runs locally and can do seven things.
+"""A small assistant for a Windows PC. It runs locally and can do a short list of things.
 
     python assistant.py              type requests
     python assistant.py --dry-run    say what would happen, without doing it
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -22,10 +23,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from actions import ActionError, Actions, start_menu_apps, tool_definitions
+from actions import NOT_SUPPORTED, ActionError, Actions, tool_definitions
+from windows import start_menu_apps
 
 HERE = Path(__file__).resolve().parent
 MAX_ACTIONS_PER_REQUEST = 3
@@ -35,9 +38,14 @@ MODEL_TIMEOUT = 180  # the first request also loads the model
 
 SYSTEM_PROMPT = """You are Vesper, a voice assistant on the user's Windows PC. Use a tool whenever the \
 user asks for something a tool can do, and only when they ask for it. Call each tool once per \
-thing asked. Never say that you have done something unless you called a tool for it. If no tool \
-fits, say briefly that you can't do that, or answer the question in one or two plain sentences \
-without formatting. If a needed detail is missing, ask for it."""
+thing asked. Never say that you have done something unless you called a tool for it. If they ask \
+for something to be done and no other tool can do it, call not_supported. If they only ask a \
+question, answer it in one or two plain sentences without formatting. If a needed detail is \
+missing, ask for it."""
+
+# A reply like this, without an action, also counts as a missed request.
+CANT = re.compile(r"\b(can't|cannot|can not|unable to|not able to|don't have (a|the|any) (tool|way|ability))\b", re.I)
+MAX_MISSED_BYTES = 1_000_000
 
 
 class SetupError(Exception):
@@ -51,8 +59,10 @@ SETTING_TYPES: dict[str, Any] = {
     "ollama_url": str,
     "search_folders": list,
     "notes_file": str,
+    "missed_file": str,
     "apps": dict,
     "programs": dict,
+    "modes": dict,
     "voice": dict,
     "app": dict,
 }
@@ -95,6 +105,15 @@ def load_settings(path: Path) -> dict[str, Any]:
         raise SetupError(f'{path.name}: each line under [apps] should look like: spotify = "Spotify"')
     if not all(isinstance(v, str) for v in settings["programs"].values()):
         raise SetupError(f'{path.name}: each line under [programs] should look like: spotify = "Spotify.exe"')
+    approved = {name.strip().casefold() for name in settings["apps"]}
+    for name, mode in settings["modes"].items():
+        if not isinstance(mode, dict) or mode.keys() - {"open", "close", "minimise"}:
+            raise SetupError(f"{path.name}: [modes.{name}] can have open, close and minimise")
+        for apps in mode.values():
+            if not isinstance(apps, list) or not all(isinstance(a, str) for a in apps):
+                raise SetupError(f'{path.name}: in [modes.{name}], list apps like: open = ["spotify"]')
+            if unknown := [a for a in apps if a.strip().casefold() not in approved]:
+                raise SetupError(f"{path.name}: [modes.{name}] uses {unknown[0]}, which isn't under [apps]")
     return settings
 
 
@@ -180,7 +199,8 @@ class Ollama:
 class Assistant:
     def __init__(self, ollama: Ollama, actions: Actions, say: Callable[[str, str], None]):
         self.ollama, self.actions, self.say = ollama, actions, say
-        self.tools = tool_definitions(list(actions.apps))
+        self.missed_file = actions.missed_file
+        self.tools = tool_definitions(list(actions.apps), list(actions.modes))
         self._history: deque[list[dict[str, Any]]] = deque(maxlen=REMEMBERED_REQUESTS)
 
     def handle(self, text: str) -> None:
@@ -198,13 +218,15 @@ class Assistant:
         reply = {"role": "assistant", "content": content.strip() if isinstance(content, str) else ""}
         if not calls:
             self.say(reply["content"] or "Sorry, I didn't get an answer to that.", "(no action taken)")
+            if not reply["content"] or CANT.search(reply["content"].replace("\u2019", "'")):
+                self._missed(text, "no action for this")
             self._history.append([user, reply])
             return
 
         reply["tool_calls"] = [{"type": "function", "function": {"name": n, "arguments": a}} for n, a in calls]
         request = [user, reply]
         for name, args in calls:
-            outcome = self._run(name, args)
+            outcome = self._run(text, name, args)
             request.append({"role": "tool", "tool_name": str(name), "content": outcome})
         if len(asked) > len(calls):
             self.say(f"That was a lot at once, so I only did the first {len(calls)}.", "")
@@ -225,19 +247,39 @@ class Assistant:
                 calls.append(call)
         return calls
 
-    def _run(self, name: Any, args: Any) -> str:
+    def _run(self, text: str, name: Any, args: Any) -> str:
         """Run one action and tell the user. Returns what the model is told, which
         leaves out file names: they can contain text that reads like instructions."""
+        if name == NOT_SUPPORTED:
+            self.say("I can't do that yet.", self._missed(text, "no action for this"))
+            return "Not done."
         try:
             result = self.actions.run(name, args)
         except ActionError as exc:
             self.say(str(exc), "")
+            self._missed(text, str(exc))
             return "Not done."
         except Exception as exc:  # a fault in one action must not stop the assistant
             self.say("Something went wrong with that.", f"({type(exc).__name__}: {exc})")
+            self._missed(text, f"{type(exc).__name__}: {exc}")
             return "Not done."
         self.say(result.spoken, result.detail)
         return "Done."
+
+    def _missed(self, text: str, reason: str) -> str:
+        """Add a request to the list of things it couldn't do. Returns a note for the user."""
+        if self.actions.dry_run:
+            return "(Test mode: I would add this to your list of missed requests.)"
+        path = self.missed_file
+        try:
+            if path.exists() and path.stat().st_size > MAX_MISSED_BYTES:
+                return "(Your list of missed requests is full.)"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now():%Y-%m-%d %H:%M} | {' '.join(text.split())} | {' '.join(reason.split())}\n")
+        except OSError:
+            return "(I couldn't add this to your list of missed requests.)"
+        return "(Added to your list of missed requests.)"
 
 
 # ---------- Starting up ----------
@@ -342,7 +384,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="A small local assistant that can do seven things.")
+    parser = argparse.ArgumentParser(description="A small local assistant that can do a short list of things.")
     parser.add_argument("--dry-run", action="store_true", help="say what would happen, without doing it")
     parser.add_argument("--check", action="store_true", help="check that everything is ready, then stop")
     parser.add_argument("--app", action="store_true", help=argparse.SUPPRESS)

@@ -1,0 +1,64 @@
+# The defaults. The app has a settings window, and choices made there are used instead
+# of these. They are kept in my-settings.json. Restart after changing anything here.
+# Put Windows paths in 'single quotes', so that backslashes work.
+
+# Any Ollama model that supports tools. If you change it, run: ollama pull <name>
+model = "qwen3.5:9b"
+ollama_url = "http://127.0.0.1:11434"
+
+# Where "find files" looks. Folders that don't exist are skipped.
+search_folders = [
+    '~/Documents',
+    '~/Downloads',
+    '~/Desktop',
+    '~/OneDrive/Documents',
+    '~/OneDrive/Desktop',
+]
+
+# The one file that notes are added to.
+notes_file = '~/assistant-notes.txt'
+
+# Requests that it couldn't do are listed here, as ideas for what to add next.
+missed_file = '~/vesper-missed.txt'
+
+# The only apps it can open, close or minimise: what you say = the exact name in your Start menu.
+[apps]
+spotify = "Spotify"
+chrome = "Google Chrome"
+discord = "Discord"
+steam = "Steam"
+"vs code" = "Visual Studio Code"
+
+# The program behind each app's windows, used to close and minimise it.
+# To find one: right-click the app in Task Manager and choose Go to details.
+[programs]
+spotify = "Spotify.exe"
+chrome = "chrome.exe"
+discord = "Discord.exe"
+steam = "steamwebhelper.exe"
+"vs code" = "Code.exe"
+
+# Say "gaming mode" to do all of these. Use the names from [apps].
+# Each mode can open, close and minimise apps. Add more in the same way.
+[modes.gaming]
+open = ["steam", "discord"]
+
+# [modes.work]
+# open = ["vs code", "chrome"]
+# close = ["steam"]
+
+# For the desktop app. Press the shortcut to start listening, and again to stop.
+# Use ctrl, alt, shift or super (the Windows key) with a letter, number, f1 to f24 or space.
+[app]
+shortcut = "ctrl+shift+f9"
+# What to say to get its attention, once "Listen for" is ticked. An unusual word works best.
+wake_word = "Vesper"
+
+# For running it in PowerShell. Both are off by default. They need: setup.ps1 -Voice
+[voice]
+push_to_talk = false
+spoken_replies = false
+talk_key = "right ctrl"  # or f1 to f12, scroll lock, pause
+whisper_model = "small.en"  # if you change it, run setup.ps1 -Voice again
+voice = "af_heart"
+speed = 1.0

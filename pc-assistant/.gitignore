@@ -1,0 +1,7 @@
+.venv/
+models/
+__pycache__/
+app/target/
+app-state.json
+my-settings.json
+my-settings.partial

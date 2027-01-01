@@ -5,7 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File .\setup.ps1 -App     also the desktop app (needs Rust)
 #
 # It installs nothing outside this folder, except the model, which Ollama stores itself,
-# and the Rust packages that -App builds with, which Rust keeps in your user folder.
+# the Rust packages that -App builds with, which Rust keeps in your user folder, and a
+# Start menu entry for the app.
 param([switch]$Voice, [switch]$App)
 
 $ErrorActionPreference = "Stop"
@@ -56,7 +57,13 @@ if ($App) {
     Get-ChildItem -Path app\src\*.rs, app\Cargo.toml | ForEach-Object { $_.LastWriteTime = Get-Date }
     cargo build --release --locked --manifest-path app\Cargo.toml
     Assert-Ok "Building the desktop app (if it is open, close it first)"
-    Write-Host "Built: $(Join-Path $PSScriptRoot 'app\target\release\pc-assistant.exe')"
+    $shell = New-Object -ComObject WScript.Shell
+    $entry = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Vesper.lnk"))
+    $entry.TargetPath = Join-Path $PSScriptRoot "app\target\release\pc-assistant.exe"
+    $entry.WorkingDirectory = $PSScriptRoot
+    $entry.IconLocation = Join-Path $PSScriptRoot "app\vesper.ico"
+    $entry.Save()
+    Write-Host "Built. Vesper is in your Start menu."
 }
 
 Write-Host ""

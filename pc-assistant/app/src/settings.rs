@@ -235,6 +235,7 @@ struct Inside {
 #[derive(Default)]
 pub struct Window {
     open: bool,
+    icon: Arc<egui::IconData>,
     inside: Arc<Mutex<Inside>>,
 }
 
@@ -249,6 +250,9 @@ impl Window {
             context.send_viewport_cmd_to(Self::id(), ViewportCommand::Focus);
         }
         self.open = true;
+        self.icon = Arc::new(crate::tray::icon());
+        // The main window may be hidden, and this one only opens when that is drawn.
+        context.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         let mut inside = self.inside.lock().unwrap();
         inside.missed = missed(&std::fs::read(missed_file).unwrap_or_default());
         if let Some(sender) = &inside.sender {
@@ -309,8 +313,10 @@ impl Window {
         if !self.open {
             return;
         }
+        let icon = self.icon.clone();
         let window = ViewportBuilder::default()
             .with_title(TITLE)
+            .with_icon(icon)
             .with_inner_size([760.0, 560.0])
             .with_min_inner_size([640.0, 420.0])
             .with_maximize_button(false);

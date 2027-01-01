@@ -59,17 +59,19 @@ A small Rust window for running the assistant without PowerShell. It needs [Rust
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Voice -App
-.\app\target\release\pc-assistant.exe
 ```
 
+Then open Vesper from the Start menu.
+
 - **The bar:** type a request and press Enter, or click the ring to start and stop listening. The arrow shows earlier replies and the three dots open the options. Drag it by any empty part.
+- **The icon by the clock:** click it to show or hide the bar, or right-click it for the settings and to close Vesper. **Minimise** hides the bar there. Windows may keep the icon behind the **^** arrow until you drag it out.
 - **Shortcut:** press Ctrl+Shift+F9 in any program to start listening, and again to send what you said. It beeps when it starts and stops. Listening also stops by itself after 30 seconds. You can change it or turn it off in the settings.
 - **Listen for "Vesper":** once turned on, say "Vesper, open Spotify" in one go, or "Vesper", wait for the beep, then ask. It starts off, because it keeps the microphone open. Phrases that don't start with the word are thrown away, and no sound is saved or leaves the PC. You can change the word in the settings.
 - **Dictation:** say "type" and then your words, or just "dictate" to keep going until you say "stop dictating", press the shortcut, or pause for 30 seconds. It types your exact words wherever the cursor is, a second or two after each pause. It never presses Enter, and it stops if you change window.
 - **Floating island:** a glowing ring at the top of the main screen that opens out to show what it hears and does. Clicks go through it. While the trigger word is on, a dim ring stays as a sign that the microphone is open. Games in exclusive full screen may hide it, so use borderless.
 - **Settings:** open them from the three dots. Press **Save** and they are used straight away, without a restart.
 
-The app loads the model when it opens and when you start listening, so replies are quicker. Ollama frees the graphics memory after about 5 minutes without use. The shortcut works while the window is minimised. Closing the window stops the assistant and any timers.
+The app loads the model when it opens and when you start listening, so replies are quicker. Ollama frees the graphics memory after about 5 minutes without use. The shortcut works while the bar is hidden. Opening Vesper again shows the one that is running. Closing it stops the assistant and any timers.
 
 ## Change the settings
 

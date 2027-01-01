@@ -11,6 +11,7 @@ mod bridge;
 mod glass;
 mod island;
 mod settings;
+mod tray;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -23,6 +24,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use island::{Island, Mood};
 use serde::{Deserialize, Serialize};
 use settings::{Settings, Switches, Window};
+use tray::{Ask, Only, Tray};
 
 const MAX_LINES: usize = 200;
 const PROBLEM: Color32 = Color32::from_rgb(255, 160, 120);
@@ -32,6 +34,8 @@ const FAINT: Color32 = Color32::from_rgb(168, 182, 194);
 const WIDTH: f32 = 640.0;
 const BAR: f32 = 54.0;
 const MAX_BELOW: f32 = 260.0;
+/// A click on the icon by the clock counts as "while using the bar" for this long after.
+const JUST_NOW: Duration = Duration::from_millis(600);
 /// How long the latest reply stays under the bar.
 const FRESH: Duration = Duration::from_secs(15);
 
@@ -111,6 +115,10 @@ struct App {
     missed_file: PathBuf,
     island: Island,
     window: Window,
+    tray: Tray,
+    /// Whether the bar has the keyboard, and when it last lost it.
+    focused: bool,
+    unfocused: Option<Instant>,
     /// Let go of the shortcut while a new one is being chosen.
     capturing: bool,
     lines: Vec<Line>,
@@ -127,7 +135,7 @@ struct App {
 }
 
 impl App {
-    fn new(context: &egui::Context, folder: PathBuf, blurred: bool) -> Self {
+    fn new(context: &egui::Context, folder: PathBuf, blurred: bool, only: Only) -> Self {
         let choices = Choices::load(&folder.join("app-state.json"));
         let mut app = Self {
             folder,
@@ -141,6 +149,9 @@ impl App {
             missed_file: PathBuf::new(),
             island: Island::default(),
             window: Window::default(),
+            tray: Tray::new(context, only),
+            focused: false,
+            unfocused: None,
             capturing: false,
             lines: Vec::new(),
             fresh_until: None,
@@ -324,6 +335,52 @@ impl App {
         self.save_choices();
     }
 
+    // ---------- The icon by the clock ----------
+
+    fn show(&self, context: &egui::Context) {
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Into the icon by the clock, if there is one.
+    fn hide(&self, context: &egui::Context) {
+        context.send_viewport_cmd(if self.tray.is_there() {
+            egui::ViewportCommand::Visible(false)
+        } else {
+            egui::ViewportCommand::Minimized(true)
+        });
+    }
+
+    fn handle_tray(&mut self, context: &egui::Context) {
+        let focused = context.input(|input| input.focused);
+        if self.focused && !focused {
+            self.unfocused = Some(Instant::now());
+        }
+        self.focused = focused;
+        while let Some(ask) = self.tray.next() {
+            match ask {
+                Ask::Show => self.show(context),
+                // Clicking the icon takes the focus away from the bar just before this.
+                Ask::Switch if focused || self.unfocused.is_some_and(|at| at.elapsed() < JUST_NOW) => {
+                    self.hide(context)
+                }
+                Ask::Switch => self.show(context),
+                Ask::Listen => {
+                    let now = self.switches();
+                    self.switch(Switches {
+                        wake: !now.wake,
+                        ..now
+                    });
+                }
+                Ask::Settings => self.window.open(context, &self.missed_file),
+                Ask::Close => context.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+            self.unfocused = None;
+        }
+        self.tray.listening(&self.wake_word, self.choices.wake_on);
+    }
+
     // ---------- The window ----------
 
     /// The bar itself: the ring, the box to type in, and two buttons.
@@ -436,7 +493,8 @@ impl App {
                 self.start(&ui.ctx().clone());
             }
             if ui.button("Minimise").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.below = Below::Nothing;
+                self.hide(ui.ctx());
             }
             if ui.button("Close Vesper").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -531,6 +589,7 @@ impl eframe::App for App {
             self.capturing = capturing;
             self.update_shortcut();
         }
+        self.handle_tray(context);
         self.island
             .update(context, self.choices.island_on, self.state, self.waking);
     }
@@ -574,11 +633,15 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let here = std::env::current_exe().unwrap_or_default();
+    let Some(only) = Only::new(&here) else {
+        return Ok(()); // the one that is already running shows itself
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([WIDTH, BAR])
             .with_decorations(false)
             .with_resizable(false)
+            .with_icon(tray::icon())
             // The island can only be see-through if the main window allows it too.
             .with_transparent(true),
         centered: true,
@@ -592,7 +655,7 @@ fn main() -> eframe::Result {
                 .ok_or("Keep this program inside the pc-assistant folder, next to assistant.py.")?;
             glass::style(&creation.egui_ctx);
             let blurred = glass::blur(creation);
-            Ok(Box::new(App::new(&creation.egui_ctx, folder, blurred)))
+            Ok(Box::new(App::new(&creation.egui_ctx, folder, blurred, only)))
         }),
     )
 }

@@ -33,7 +33,7 @@ pub fn style(context: &egui::Context) {
 pub fn panel(painter: &Painter, area: Rect, corner: f32, blurred: bool) {
     let round = CornerRadius::same(corner as u8);
     // Dark enough to read over a white window, even without the blur.
-    let tint = if blurred { 120 } else { 212 };
+    let tint = if blurred { 170 } else { 212 };
     painter.rect_filled(area, round, Color32::from_rgba_unmultiplied(16, 22, 32, tint));
 
     // Light on the top edge, with a sheen below it. Both fade out before the round corners.

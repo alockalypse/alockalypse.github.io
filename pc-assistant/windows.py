@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -182,9 +183,11 @@ def show_window(process: str) -> bool:
     # first send an empty mouse event, which moves and presses nothing.
     _send_input([_Input()])
     user32.SetForegroundWindow(window)
-    if user32.GetForegroundWindow() != window:
-        raise ActionError("Windows wouldn't bring it to the front.")
-    return True
+    for _ in range(50):  # it takes Windows a few milliseconds
+        if user32.GetForegroundWindow() == window:
+            return True
+        time.sleep(0.01)
+    raise ActionError("Windows wouldn't bring it to the front.")
 
 
 # ---------- Keys ----------

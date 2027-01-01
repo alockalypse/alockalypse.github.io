@@ -52,6 +52,8 @@ if ($App) {
         throw "Rust was not found. Install it from https://rustup.rs, then open a new PowerShell window and run this again."
     }
     Write-Host "Building the desktop app (a few minutes the first time)..."
+    # Files from a GitHub ZIP can look older than the last build, and Cargo would then skip them.
+    Get-ChildItem -Path app\src\*.rs, app\Cargo.toml | ForEach-Object { $_.LastWriteTime = Get-Date }
     cargo build --release --locked --manifest-path app\Cargo.toml
     Assert-Ok "Building the desktop app (if it is open, close it first)"
     Write-Host "Built: $(Join-Path $PSScriptRoot 'app\target\release\pc-assistant.exe')"

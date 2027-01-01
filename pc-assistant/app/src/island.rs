@@ -21,6 +21,8 @@ const TITLE: &str = "Vesper island";
 const SIZE: egui::Vec2 = vec2(680.0, 60.0);
 const TEXT_TIME: Duration = Duration::from_secs(6);
 pub const FRAME: Duration = Duration::from_millis(33);
+/// How long Windows takes to slide the island's window into place.
+const SETTLE: Duration = Duration::from_millis(300);
 const MAX_CHARS: usize = 60;
 
 const RING: f32 = 17.0;
@@ -55,6 +57,8 @@ struct Face {
     view: View,
     levels: VecDeque<f32>,
     width: f32,
+    /// When its window opened.
+    opened: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,6 +182,13 @@ fn shorten(text: &str) -> String {
 // ---------- Drawing ----------
 
 fn draw(ui: &mut egui::Ui, face: &mut Face) {
+    // Windows slides a new window into place, so stay clear until that is over, then fade in.
+    let open = face.opened.get_or_insert_with(Instant::now).elapsed();
+    let fade = open.saturating_sub(SETTLE).as_secs_f32() / 0.15;
+    if fade < 1.0 {
+        ui.set_opacity(fade);
+        ui.ctx().request_repaint_after(FRAME);
+    }
     let painter = ui.painter().clone();
     let (time, step) = ui.input(|input| (input.time as f32, input.stable_dt.min(0.1)));
     let mood = face.view.mood;

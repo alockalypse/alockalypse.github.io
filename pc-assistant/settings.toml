@@ -38,6 +38,8 @@ steam = "steamwebhelper.exe"
 # Use ctrl, alt, shift or super (the Windows key) with a letter, number, f1 to f24 or space.
 [app]
 shortcut = "ctrl+shift+f9"
+# What to say to get its attention, once "Listen for" is ticked. An unusual word works best.
+wake_word = "Vesper"
 
 # For running it in PowerShell. Both are off by default. They need: setup.ps1 -Voice
 [voice]

@@ -2,6 +2,10 @@
 
 The microphone is only open while the talk key is held down or, in the app, between
 turning listening on and off. It always closes after MAX_RECORD_SECONDS.
+
+The one exception is the trigger word, which is off until you turn it on in the app. It
+needs the microphone open all the time. Sound is only ever held in memory, and anything
+that doesn't start with the word is thrown away.
 """
 
 from __future__ import annotations
@@ -14,12 +18,18 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 MODELS = Path(__file__).resolve().parent / "models"
 SAMPLE_RATE = 16000
 MAX_RECORD_SECONDS = 30
 MIN_RECORD_SECONDS = 0.3
+
+# Cutting continuous sound into phrases, for the trigger word.
+BLOCK = 512  # samples, 32 ms
+CHECK_BLOCKS = 8  # look for speech every 256 ms
+END_CHECKS = 3  # this many checks without speech end a phrase
+MAX_PHRASE_SECONDS = 10  # longer is a conversation, not a request
 
 _RELEASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
 # File name -> expected SHA-256. A download that doesn't match is thrown away.
@@ -63,6 +73,45 @@ def load_whisper(name: str, *, offline: bool) -> Any:
     )
 
 
+class PhraseCutter:
+    """Turns a stream of sound into separate phrases, each ending with a short silence."""
+
+    def __init__(self, has_speech: Callable[[Any], bool]):
+        self._has_speech = has_speech
+        self.reset()
+
+    def reset(self) -> None:
+        self._blocks: list[Any] = []
+        self._since_check = self._quiet = 0
+        self.hearing = self._too_long = False
+
+    def feed(self, block: Any) -> Any:
+        """Add one BLOCK of samples. Returns a phrase when one has just ended."""
+        import numpy
+
+        self._blocks.append(block)
+        self._since_check += 1
+        if self._since_check < CHECK_BLOCKS:
+            return None
+        self._since_check = 0
+        # Includes the previous blocks, because the detector needs a run-up.
+        speech = self._has_speech(numpy.concatenate(self._blocks[-3 * CHECK_BLOCKS :]))
+        if speech:
+            self.hearing, self._quiet = True, 0
+        elif self.hearing:
+            self._quiet += 1
+        if not self.hearing:
+            del self._blocks[: -2 * CHECK_BLOCKS]  # keep a little, so the first sound isn't lost
+        elif self._quiet >= END_CHECKS:
+            phrase = None if self._too_long else numpy.concatenate(self._blocks)
+            self.reset()
+            return phrase
+        elif len(self._blocks) * BLOCK > MAX_PHRASE_SECONDS * SAMPLE_RATE:
+            self._too_long = True
+            del self._blocks[: -3 * CHECK_BLOCKS]
+        return None
+
+
 class Speaker:
     """Reads replies aloud, one at a time, on its own thread."""
 
@@ -80,6 +129,10 @@ class Speaker:
     def synthesise(self, text: str):
         lang = "en-gb" if self.voice.startswith("b") else "en-us"
         return self._kokoro.create(text, voice=self.voice, speed=self.speed, lang=lang)
+
+    @property
+    def busy(self) -> bool:
+        return self._queue.unfinished_tasks > 0
 
     def say(self, text: str) -> None:
         self._queue.put((self._generation, text))
@@ -118,6 +171,14 @@ class Listener:
             self._vk = KEYS[key.casefold()]
         self._np, self._sd = numpy, sounddevice
         self._whisper = load_whisper(whisper_model, offline=True)
+        self._whisper_lock = threading.Lock()
+        self.hearing = False  # someone is part-way through a phrase
+        self.level = 0.0  # how loud the microphone is right now, from 0 to 1
+
+    def _measure(self, sound: Any) -> Any:
+        loudness = float(self._np.sqrt(self._np.mean(sound**2)))  # speech is usually 0.01 to 0.2
+        self.level = round(min(1.0, (loudness * 6) ** 0.5), 2)
+        return sound
 
     def _held(self) -> bool:
         # Asks Windows about this one key. Nothing else you type is seen.
@@ -141,7 +202,7 @@ class Listener:
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype="float32",
-            callback=lambda data, *_: chunks.append(data.copy()),
+            callback=lambda data, *_: chunks.append(self._measure(data.copy())),
         ):
             while keep_going() and time.monotonic() - started < MAX_RECORD_SECONDS:
                 time.sleep(0.02)
@@ -149,8 +210,46 @@ class Listener:
             return None
         return self._np.concatenate(chunks).reshape(-1)
 
-    def transcribe(self, audio: Any) -> str:
-        segments, _ = self._whisper.transcribe(
-            audio, language="en", beam_size=3, vad_filter=True, condition_on_previous_text=False
-        )
-        return " ".join(s.text.strip() for s in segments).strip()
+    def phrases(self, keep_going: Callable[[], bool], ignore: Callable[[], bool]) -> Iterator[Any]:
+        """Keep the microphone open and give each phrase as it ends, or None several
+        times a second while there isn't one. Sound is dropped while ignore() is true."""
+        from faster_whisper.vad import get_vad_model
+
+        detector = get_vad_model()
+        cutter = PhraseCutter(lambda sound: bool((detector(sound)[-CHECK_BLOCKS:] > 0.5).any()))
+        blocks: queue.Queue[Any] = queue.Queue()
+        try:
+            with self._sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                blocksize=BLOCK,
+                callback=lambda data, *_: blocks.put(self._measure(data.reshape(-1).copy())),
+            ):
+                while keep_going():
+                    try:
+                        block = blocks.get(timeout=3)
+                    except queue.Empty:
+                        raise RuntimeError("no sound is coming from it") from None
+                    if ignore():
+                        cutter.reset()
+                        phrase = None
+                    else:
+                        phrase = cutter.feed(block)
+                    self.hearing = cutter.hearing
+                    yield phrase
+        finally:
+            self.hearing = False
+
+    def transcribe(self, audio: Any, expect: str | None = None) -> str:
+        """`expect` is an unusual word that is likely to be said."""
+        with self._whisper_lock:
+            segments, _ = self._whisper.transcribe(
+                audio,
+                language="en",
+                beam_size=3,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                hotwords=expect,
+            )
+            return " ".join(s.text.strip() for s in segments).strip()

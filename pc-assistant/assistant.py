@@ -33,7 +33,7 @@ REMEMBERED_REQUESTS = 6
 MODEL_OPTIONS = {"temperature": 0, "num_ctx": 8192}
 MODEL_TIMEOUT = 180  # the first request also loads the model
 
-SYSTEM_PROMPT = """You are a voice assistant on the user's Windows PC. Use a tool whenever the \
+SYSTEM_PROMPT = """You are Vesper, a voice assistant on the user's Windows PC. Use a tool whenever the \
 user asks for something a tool can do, and only when they ask for it. Call each tool once per \
 thing asked. Never say that you have done something unless you called a tool for it. If no tool \
 fits, say briefly that you can't do that, or answer the question in one or two plain sentences \
@@ -86,7 +86,9 @@ def load_settings(path: Path) -> dict[str, Any]:
         raise SetupError(f"{path.name} has a mistake in it: {exc}\nPut Windows paths in 'single quotes'.") from exc
     _check_types(settings, SETTING_TYPES, path.name)
     _check_types(settings["voice"], VOICE_TYPES, f"{path.name} [voice]")
-    _check_types(settings["app"], {"shortcut": str}, f"{path.name} [app]")
+    _check_types(settings["app"], {"shortcut": str, "wake_word": str}, f"{path.name} [app]")
+    if not settings["app"]["wake_word"].isalpha():
+        raise SetupError(f"{path.name}: wake_word must be one word, with letters only")
     if not all(isinstance(p, str) for p in settings["search_folders"]):
         raise SetupError(f"{path.name}: search_folders must be a list of paths in quotes")
     if not settings["apps"] or not all(isinstance(v, str) for v in settings["apps"].values()):

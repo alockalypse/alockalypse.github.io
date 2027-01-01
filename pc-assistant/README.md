@@ -1,4 +1,4 @@
-# PC assistant
+# Vesper, a PC assistant
 
 A small assistant for a Windows PC that runs locally. You type a request (or speak), a model in [Ollama](https://ollama.com) picks an action, and the program carries it out.
 
@@ -57,6 +57,8 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Voice -App
 ```
 
 - **Shortcut:** press Ctrl+Shift+F9 in any program to start listening, and again to send what you said. It beeps when it starts and stops. Listening also stops by itself after 30 seconds. Untick **Shortcut** to turn it off.
+- **Listen for "Vesper":** once ticked, say "Vesper, open Spotify" in one go, or "Vesper", wait for the beep, then ask. It starts off, because it keeps the microphone open. Phrases that don't start with the word are thrown away, and no sound is saved or leaves the PC. You can change the word in the settings.
+- **Floating island:** a glowing ring at the top of the main screen that opens out to show what it hears and does. Clicks go through it. While the trigger word is on, a dim ring stays as a sign that the microphone is open. Games in exclusive full screen may hide it, so use borderless.
 - **Listen**, **Speak replies** and **Test mode** do what they say. You can type requests too.
 - **Settings** opens `settings.toml`, where you can change the shortcut. Press **Restart** afterwards.
 

@@ -18,6 +18,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
+try:
+    import numpy
+except ImportError:
+    numpy = None
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -354,6 +359,7 @@ class SettingsTests(Case):
             ("notes_file", "note_file", "missing: notes_file"),
             ("push_to_talk = false", 'push_to_talk = "no"', "push_to_talk"),
             ("speed = 1.0", "speed = true", "speed"),
+            ('wake_word = "Vesper"', 'wake_word = "hey you"', "one word"),
             ("model =", "extra = 1\nmodel =", "extra"),
         ):
             with self.assertRaisesRegex(assistant.SetupError, expected):
@@ -369,11 +375,16 @@ class AppTests(Case):
         self.addCleanup(self.model.close)
         self.settings |= {
             "voice": {"spoken_replies": False, "whisper_model": "w", "voice": "v", "speed": 1.0},
-            "app": {"shortcut": "ctrl+shift+f9"},
+            "app": {"shortcut": "ctrl+shift+f9", "wake_word": "Vesper"},
         }
         self.events = queue.Queue()
         self.listener = mock.Mock()
         self.listener.record_while.side_effect = self.record
+        self.listener.phrases.side_effect = self.hear
+        self.listener.transcribe.side_effect = lambda phrase, expect=None: phrase
+        self.listener.hearing = False
+        self.listener.level = 0.5
+        self.phrases = queue.Queue()
         self.recording = threading.Event()
         for patch in (
             mock.patch.object(voice, "Listener", return_value=self.listener),
@@ -392,6 +403,17 @@ class AppTests(Case):
             time.sleep(0.01)
         self.recording.clear()
         return "audio"
+
+    def hear(self, keep_going, ignore):
+        """Gives the words put in self.phrases as if they had been spoken."""
+        while keep_going():
+            try:
+                phrase = self.phrases.get(timeout=0.01)
+            except queue.Empty:
+                phrase = None
+            if isinstance(phrase, Exception):
+                raise phrase
+            yield None if ignore() else phrase
 
     def wait_for(self, kind, **expected):
         while True:
@@ -415,12 +437,13 @@ class AppTests(Case):
 
     def test_microphone_switches_on_and_off(self):
         self.start()
-        self.listener.transcribe.return_value = "note buy milk"
+        self.listener.transcribe.side_effect = ["note buy milk"]
         self.model.reply()  # answers the warm-up when listening starts
         self.model.reply("", call("add_note", text="buy milk"))
         self.bridge.command({"do": "mic"})
         self.wait_for("state", state="listening")
         self.assertTrue(self.recording.wait(5))
+        self.assertEqual(self.wait_for("level")["level"], 0.5)
         self.bridge.command({"do": "mic"})
         self.wait_for("you", text="note buy milk")
         self.wait_for("reply", text="Noted.")
@@ -461,6 +484,88 @@ class AppTests(Case):
         self.bridge.command({"do": "text", "text": "open spotify"})
         self.assertIn("Test mode", self.wait_for("reply")["text"])
 
+    def start_waking(self):
+        self.start()
+        self.model.replies += [(200, {})] * 2  # answers the warm-ups
+        self.bridge.command({"do": "set", "wake": True})
+        self.assertTrue(self.wait_for("wake", on=True))
+
+    def test_trigger_word_is_off_to_begin_with(self):
+        self.start()
+        self.listener.phrases.assert_not_called()
+
+    def test_trigger_word_and_request_together(self):
+        self.start_waking()
+        with mock.patch.object(self.bridge.ollama, "warm_up"):
+            self.model.replies.clear()
+            self.model.reply("", call("add_note", text="buy milk"))
+            self.phrases.put("They said Vesper was a good film.")
+            self.phrases.put("Vesper, note buy milk")
+            self.assertEqual(self.wait_for("you")["text"], "note buy milk")
+            self.wait_for("reply", text="Noted.")
+
+    def test_trigger_word_then_request(self):
+        self.start_waking()
+        with mock.patch.object(self.bridge.ollama, "warm_up"):
+            self.model.replies.clear()
+            self.model.reply("Hello")
+            self.phrases.put("Vesper.")
+            self.wait_for("state", state="awake")
+            self.phrases.put("say hello")
+            self.assertEqual(self.wait_for("you")["text"], "say hello")
+            self.wait_for("state", state="idle")
+
+    def test_it_stops_waiting_for_a_request(self):
+        with (
+            mock.patch.object(app_bridge, "AWAKE_SECONDS", 0.1),
+            mock.patch.object(self.bridge.ollama, "warm_up"),
+        ):
+            self.start_waking()
+            self.phrases.put("Vesper.")
+            self.wait_for("state", state="awake")
+            self.wait_for("state", state="idle")
+            self.phrases.put("something else")
+            time.sleep(0.1)
+            self.assertTrue(self.events.empty())
+
+    def test_trigger_word_ignores_its_own_voice_and_recordings(self):
+        self.assertFalse(self.bridge._ignore_sound())
+        self.bridge.speaker = mock.Mock(busy=True)
+        self.assertTrue(self.bridge._ignore_sound())
+        self.bridge.speaker.busy = False
+        self.bridge._recording = threading.Event()
+        self.assertTrue(self.bridge._ignore_sound())
+
+    def test_trigger_word_turns_off(self):
+        self.start_waking()
+        self.bridge.command({"do": "set", "wake": False})
+        self.wait_for("wake", on=False)
+        self.phrases.put("Vesper, open spotify")
+        time.sleep(0.1)
+        while not self.events.empty():
+            self.assertNotEqual(self.events.get()["event"], "you")
+
+    def test_unplugged_microphone_turns_the_trigger_word_off(self):
+        self.start_waking()
+        self.phrases.put(OSError("unplugged"))
+        self.assertIn("unplugged", self.wait_for("problem")["text"])
+        self.wait_for("wake", on=False)
+
+    def test_recognising_the_trigger_word(self):
+        for text, request in (
+            ("Vesper, open Spotify.", "open Spotify."),
+            ("Hey Vespa open Spotify", "open Spotify"),
+            ("vesper", ""),
+            ("Okay, Vesper!", ""),
+            ("Jasper, come here", None),
+            ("Jesper, come here", None),
+            ("Whisper it", None),
+            ("I saw Vesper", None),
+            ("", None),
+            ("...", None),
+        ):
+            self.assertEqual(app_bridge.after_wake_word(text, "Vesper"), request, text)
+
     def test_bad_commands_are_ignored(self):
         self.start()
         for command in ([], {}, {"do": "launch"}, {"do": "text", "text": 5}, {"do": "text", "text": " "}):
@@ -469,6 +574,24 @@ class AppTests(Case):
 
 
 class VoiceTests(Case):
+    def cut(self, pattern):
+        """Feed in checks' worth of sound: # is speech, . is quiet. Returns phrase lengths in checks."""
+        cutter = voice.PhraseCutter(lambda sound: bool(sound[-1]))
+        lengths = []
+        for mark in pattern:
+            for _ in range(voice.CHECK_BLOCKS):
+                phrase = cutter.feed(numpy.full(voice.BLOCK, mark == "#"))
+                if phrase is not None:
+                    lengths.append(len(phrase) / voice.BLOCK / voice.CHECK_BLOCKS)
+        return lengths
+
+    @unittest.skipUnless(numpy, "needs the voice parts")
+    def test_cutting_sound_into_phrases(self):
+        self.assertEqual(self.cut("........"), [])
+        self.assertEqual(self.cut(".....##....."), [2 + 2 + 3])  # a little before, and the closing silence
+        self.assertEqual(self.cut("...##.##......#...."), [2 + 5 + 3, 2 + 1 + 3])
+        self.assertEqual(self.cut("..." + "#" * 60 + "....##..."), [1 + 2 + 3])  # a long one is dropped
+
     def test_downloads_are_checked(self):
         (self.files / "a.bin").write_bytes(b"real")
         models = self.folder / "models"

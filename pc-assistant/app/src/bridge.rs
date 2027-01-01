@@ -17,6 +17,8 @@ pub enum State {
     Loading,
     Idle,
     Listening,
+    /// It heard just the trigger word and is waiting for the request.
+    Awake,
     Thinking,
     /// The assistant isn't running. Only this app sets it.
     #[serde(skip)]
@@ -29,6 +31,15 @@ pub enum Event {
     Ready {
         shortcut: String,
         speak: bool,
+        wake_word: String,
+    },
+    /// How loud the microphone is, from 0 to 1.
+    Level {
+        level: f32,
+    },
+    /// Whether it is listening for the trigger word.
+    Wake {
+        on: bool,
     },
     State {
         state: State,
@@ -79,6 +90,10 @@ impl Sender {
 
     pub fn speak(&self, on: bool) {
         self.send(json!({"do": "set", "speak": on}));
+    }
+
+    pub fn wake(&self, on: bool) {
+        self.send(json!({"do": "set", "wake": on}));
     }
 
     pub fn test_mode(&self, on: bool) {
@@ -200,10 +215,11 @@ mod tests {
     #[test]
     fn understands_every_event() {
         assert_eq!(
-            parse(r#"{"event": "ready", "shortcut": "f9", "speak": true}"#),
+            parse(r#"{"event": "ready", "shortcut": "f9", "speak": true, "wake_word": "Vesper"}"#),
             Some(Event::Ready {
                 shortcut: "f9".into(),
-                speak: true
+                speak: true,
+                wake_word: "Vesper".into()
             })
         );
         assert_eq!(
@@ -214,9 +230,7 @@ mod tests {
         );
         assert_eq!(
             parse(r#"{"event": "you", "text": "caf\u00e9"}"#),
-            Some(Event::You {
-                text: "café".into()
-            })
+            Some(Event::You { text: "café".into() })
         );
         assert_eq!(
             parse(r#"{"event": "reply", "text": "Found 1", "detail": "a.txt"}"#),

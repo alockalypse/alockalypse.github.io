@@ -1,5 +1,6 @@
-//! A small window for the PC assistant: what it heard and did, a microphone
-//! button, and a keyboard shortcut that can be switched on and off.
+//! Vesper, a small window for the PC assistant: what it heard and did, a microphone
+//! button, a keyboard shortcut, a trigger word and a floating island. The last three
+//! can each be switched on and off.
 //!
 //! It can't do anything to the PC itself. It only passes requests to
 //! assistant.py, and opens settings.toml when asked.
@@ -7,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod island;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,10 +18,12 @@ use bridge::{Bridge, Event, State};
 use eframe::egui::{self, Color32, RichText};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use island::Island;
 use serde::{Deserialize, Serialize};
 
 const MAX_LINES: usize = 200;
 const PROBLEM: Color32 = Color32::from_rgb(230, 120, 80);
+const READY: Color32 = Color32::from_rgb(90, 180, 100);
 const LISTENING: Color32 = Color32::from_rgb(200, 50, 50);
 
 /// Choices made in the window, kept for next time in app-state.json.
@@ -27,6 +31,9 @@ const LISTENING: Color32 = Color32::from_rgb(200, 50, 50);
 #[serde(default)]
 struct Choices {
     shortcut_on: bool,
+    /// Off until it's ticked, because it keeps the microphone open.
+    wake_on: bool,
+    island_on: bool,
     /// Empty until it's changed here. Until then settings.toml decides.
     speak: Option<bool>,
 }
@@ -35,6 +42,8 @@ impl Default for Choices {
     fn default() -> Self {
         Self {
             shortcut_on: true,
+            wake_on: false,
+            island_on: true,
             speak: None,
         }
     }
@@ -73,6 +82,10 @@ struct App {
     state: State,
     speak: bool,
     test_mode: bool,
+    /// Whether it is really listening for the trigger word, as opposed to being asked to.
+    waking: bool,
+    wake_word: String,
+    island: Island,
     lines: Vec<Line>,
     typed: String,
     shortcut_name: String,
@@ -90,6 +103,9 @@ impl App {
             state: State::Stopped,
             speak: false,
             test_mode: false,
+            waking: false,
+            wake_word: "Vesper".into(),
+            island: Island::default(),
             lines: Vec::new(),
             typed: String::new(),
             shortcut_name: String::new(),
@@ -123,6 +139,7 @@ impl App {
         self.release_shortcut();
         self.bridge = None;
         self.state = State::Stopped;
+        self.waking = false;
     }
 
     fn add(&mut self, who: Who, text: String, detail: String) {
@@ -135,23 +152,38 @@ impl App {
     fn handle_events(&mut self) {
         while let Some(event) = self.bridge.as_ref().and_then(|b| b.events.try_recv().ok()) {
             match event {
-                Event::Ready { shortcut, speak } => {
+                Event::Ready {
+                    shortcut,
+                    speak,
+                    wake_word,
+                } => {
+                    self.wake_word = wake_word;
                     self.shortcut_name = shortcut;
                     self.speak = self.choices.speak.unwrap_or(speak);
                     if let Some(bridge) = &self.bridge {
                         bridge.sender.speak(self.speak);
                         bridge.sender.test_mode(self.test_mode);
+                        bridge.sender.wake(self.choices.wake_on);
                     }
                     if self.choices.shortcut_on {
                         self.register_shortcut();
                     }
                 }
                 Event::State { state } => self.state = state,
-                Event::You { text } => self.add(Who::You, text, String::new()),
-                Event::Reply { text, detail } => {
-                    self.add(Who::Assistant, text.trim().into(), detail)
+                Event::Level { level } => self.island.hear(level),
+                Event::Wake { on } => self.waking = on,
+                Event::You { text } => {
+                    self.island.show_text(&text);
+                    self.add(Who::You, text, String::new());
                 }
-                Event::Problem { text, detail } => self.add(Who::Problem, text, detail),
+                Event::Reply { text, detail } => {
+                    self.island.show_text(text.trim());
+                    self.add(Who::Assistant, text.trim().into(), detail);
+                }
+                Event::Problem { text, detail } => {
+                    self.island.show_problem(&text);
+                    self.add(Who::Problem, text, detail);
+                }
                 Event::Ended { reason } => {
                     self.stop();
                     self.add(Who::Problem, "The assistant stopped.".into(), reason);
@@ -173,11 +205,7 @@ impl App {
             );
             return;
         };
-        match self
-            .hotkeys
-            .as_ref()
-            .map(|hotkeys| hotkeys.register(hotkey))
-        {
+        match self.hotkeys.as_ref().map(|hotkeys| hotkeys.register(hotkey)) {
             Some(Ok(())) => self.shortcut = Some(hotkey),
             _ => self.add(
                 Who::Problem,
@@ -200,11 +228,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        let editor = if cfg!(windows) {
-            "notepad.exe"
-        } else {
-            "xdg-open"
-        };
+        let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
         if let Err(error) = Command::new(editor)
             .arg(self.folder.join("settings.toml"))
             .spawn()
@@ -224,8 +248,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let (colour, words) = match self.state {
                 State::Loading => (Color32::GOLD, "Loading, this can take a minute or two..."),
-                State::Idle => (Color32::from_rgb(90, 180, 100), "Ready"),
+                State::Idle => (READY, "Ready"),
                 State::Listening => (LISTENING, "Listening..."),
+                State::Awake => (LISTENING, "Yes? Say your request"),
                 State::Thinking => (Color32::GOLD, "Thinking..."),
                 State::Stopped => (Color32::GRAY, "Not running"),
             };
@@ -233,11 +258,7 @@ impl App {
             ui.painter().circle_filled(dot.center(), 5.0, colour);
             ui.label(RichText::new(words).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.bridge.is_some() {
-                    "Restart"
-                } else {
-                    "Start"
-                };
+                let label = if self.bridge.is_some() { "Restart" } else { "Start" };
                 if ui
                     .button(label)
                     .on_hover_text("Also picks up changes to the settings")
@@ -269,11 +290,29 @@ impl App {
                 }
                 self.save_choices();
             }
+            let wake = ui
+                .checkbox(
+                    &mut self.choices.wake_on,
+                    format!("Listen for \"{}\"", self.wake_word),
+                )
+                .on_hover_text("Keeps the microphone open. Sound stays on this PC and isn't saved.");
+            if wake.changed() {
+                if let Some(bridge) = &self.bridge {
+                    bridge.sender.wake(self.choices.wake_on);
+                }
+                self.save_choices();
+            }
             if ui.checkbox(&mut self.speak, "Speak replies").changed() {
                 self.choices.speak = Some(self.speak);
                 if let Some(bridge) = &self.bridge {
                     bridge.sender.speak(self.speak);
                 }
+                self.save_choices();
+            }
+            let island = ui
+                .checkbox(&mut self.choices.island_on, "Floating island")
+                .on_hover_text("Shows what it's doing on top of other windows");
+            if island.changed() {
                 self.save_choices();
             }
             let test_mode = ui
@@ -298,8 +337,7 @@ impl App {
         ui.horizontal(|ui| {
             let listening = self.state == State::Listening;
             let button = if listening {
-                egui::Button::new(RichText::new("Stop and send").color(Color32::WHITE))
-                    .fill(LISTENING)
+                egui::Button::new(RichText::new("Stop and send").color(Color32::WHITE)).fill(LISTENING)
             } else {
                 egui::Button::new("Listen")
             };
@@ -315,8 +353,7 @@ impl App {
                     .hint_text("Type a request")
                     .desired_width(f32::INFINITY);
                 let field = ui.add(field);
-                let enter =
-                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if (send || enter) && !self.typed.trim().is_empty() {
                     sender.text(self.typed.trim());
                     self.typed.clear();
@@ -333,7 +370,9 @@ impl App {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 if self.lines.is_empty() {
-                    ui.weak("Try \"open Spotify\", \"set a 10 minute timer\" or \"make a note to buy milk\".");
+                    ui.weak(
+                        "Try \"open Spotify\", \"set a 10 minute timer\" or \"make a note to buy milk\".",
+                    );
                 }
                 for line in &self.lines {
                     let text = match line.who {
@@ -352,14 +391,22 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.island
+            .update(context, self.choices.island_on, self.state, self.waking);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
         egui::Panel::bottom("input").show(ui, |ui| self.input(ui));
         egui::CentralPanel::default().show(ui, |ui| self.conversation(ui));
+        self.island.show(ui.ctx());
+    }
+
+    /// Clear, so that only the pill of the island can be seen.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -372,11 +419,13 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([520.0, 440.0])
-            .with_min_inner_size([420.0, 260.0]),
+            .with_min_inner_size([420.0, 260.0])
+            // The island can only be see-through if the main window allows it too.
+            .with_transparent(true),
         ..Default::default()
     };
     eframe::run_native(
-        "PC assistant",
+        "Vesper",
         options,
         Box::new(move |creation| {
             let folder = bridge::find_folder(&here)

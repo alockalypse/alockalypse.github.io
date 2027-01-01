@@ -220,6 +220,8 @@ struct Inside {
     installed: Option<Vec<Installed>>,
     open_programs: Vec<String>,
     search: String,
+    /// The app whose program is being looked at, by its place in the list.
+    more: Option<usize>,
     new_mode: String,
     /// What happened when it was last saved, and whether that is a problem.
     note: Option<(String, bool)>,
@@ -276,10 +278,14 @@ impl Window {
         self.inside.lock().unwrap().note = Some((text, true));
     }
 
-    pub fn apps(&self, installed: Vec<Installed>, open_programs: Vec<String>) {
+    pub fn apps(&self, installed: Option<Vec<Installed>>, open_programs: Option<Vec<String>>) {
         let mut inside = self.inside.lock().unwrap();
-        inside.installed = Some(installed);
-        inside.open_programs = open_programs;
+        if installed.is_some() {
+            inside.installed = installed;
+        }
+        if let Some(programs) = open_programs {
+            inside.open_programs = programs;
+        }
     }
 
     /// Keep the switches here and in the bar the same. Returns any change made here, and
@@ -498,15 +504,28 @@ impl Inside {
                     if ui.button("Remove").clicked() {
                         remove = Some(index);
                     }
+                    if ui.selectable_label(self.more == Some(index), "More").clicked() {
+                        self.more = if self.more == Some(index) {
+                            None
+                        } else {
+                            Some(index)
+                        };
+                        if let Some(sender) = &self.sender {
+                            sender.list_apps(); // it may have been opened since
+                        }
+                    }
                     text_box(ui, &format!("What you call {}", app.name), &mut app.say, 150.0);
                     ui.label(RichText::new("Say").color(FAINT));
                 });
-                if app.program.is_empty() {
-                    let help =
-                        "Open the app, then choose its program here, so it can be minimised and closed.";
+                if app.program.is_empty() || self.more == Some(index) {
+                    let help = "Used to minimise, close and switch to it. If that goes wrong, open the app and choose its program here.";
                     row(ui, "", help, |ui| {
                         ComboBox::from_id_salt(("program", index))
-                            .selected_text("Choose...")
+                            .selected_text(if app.program.is_empty() {
+                                "Choose..."
+                            } else {
+                                app.program.as_str()
+                            })
                             .width(190.0)
                             .show_ui(ui, |ui| {
                                 for program in &self.open_programs {
@@ -519,6 +538,7 @@ impl Inside {
         }
         if let Some(index) = remove {
             self.draft.remove_app(index);
+            self.more = None;
         }
     }
 
@@ -556,6 +576,7 @@ impl Inside {
         }
         if let Some(app) = add {
             self.draft.add_app(&app);
+            self.more = None;
             self.search.clear();
         }
     }

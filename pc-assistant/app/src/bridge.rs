@@ -47,8 +47,8 @@ pub enum Event {
     },
     /// For choosing one in the settings window.
     Apps {
-        installed: Vec<Installed>,
-        open: Vec<String>,
+        installed: Option<Vec<Installed>>,
+        open: Option<Vec<String>>,
     },
     /// How loud the microphone is, from 0 to 1.
     Level {

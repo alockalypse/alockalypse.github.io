@@ -14,8 +14,8 @@ To the app:    {"event": "ready", "settings": {...}, "speak": false, "missed_fil
                                                           user_settings.py has what is in the settings
                {"event": "saved", "settings": {...}}      they are in use now
                {"event": "refused", "text": "..."}        nothing was saved, and why
-               {"event": "apps", "installed": [{"name": "Spotify", "program": "Spotify.exe"}],
-                "open": ["Spotify.exe"]}
+               {"event": "apps", "installed": [{"name": "Spotify", "program": "Spotify.exe"}]}
+               {"event": "apps", "open": ["Spotify.exe"]}  programs with a window open
                {"event": "state", "state": "loading" | "idle" | "listening" | "awake" | "dictating" | "thinking"}
                ("awake" is waiting for the request, after hearing just the trigger word)
                {"event": "level", "level": 0.4}           how loud you are, while listening or awake
@@ -178,13 +178,12 @@ class Bridge:
 
     def _list_apps(self) -> None:
         try:
-            installed = self.actions.pc.installed_apps()
             programs = self.actions.pc.open_programs()
+            programs = [program for program in programs if program.casefold() not in user_settings.SHARED_PROGRAMS]
+            self.send(event="apps", open=programs)  # first, because the Start menu takes a few seconds
+            self.send(event="apps", installed=self.actions.pc.installed_apps())
         except (ActionError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             self.send(event="refused", text="I couldn't read your Start menu.")
-            return
-        programs = [program for program in programs if program.casefold() not in user_settings.SHARED_PROGRAMS]
-        self.send(event="apps", installed=installed, open=programs)
 
     def _try_voice(self) -> None:
         self._load_speaker()

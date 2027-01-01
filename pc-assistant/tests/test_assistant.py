@@ -613,6 +613,7 @@ class AppTests(Case):
         pc.open_programs.return_value = ["ApplicationFrameHost.exe", "Discord.exe"]
         self.bridge.command({"do": "list_apps"})
         self.assertEqual(self.wait_for("apps")["open"], ["Discord.exe"])
+        self.assertEqual(self.wait_for("apps")["installed"][0]["name"], "Steam")
         pc.installed_apps.side_effect = OSError
         self.bridge.command({"do": "list_apps"})
         self.wait_for("refused")

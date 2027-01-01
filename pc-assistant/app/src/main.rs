@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use settings::{Settings, Switches, Window};
 
 const MAX_LINES: usize = 200;
-const PROBLEM: Color32 = Color32::from_rgb(230, 120, 80);
+const PROBLEM: Color32 = Color32::from_rgb(255, 160, 120);
 const BRIGHT: Color32 = Color32::from_rgb(238, 246, 250);
 const FAINT: Color32 = Color32::from_rgb(168, 182, 194);
 

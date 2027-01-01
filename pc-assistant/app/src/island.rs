@@ -369,6 +369,7 @@ fn settle_window() {
         DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         DwmSetWindowAttribute,
     };
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
         SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
@@ -389,7 +390,8 @@ fn settle_window() {
             return;
         }
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if style & WS_EX_NOACTIVATE as isize == 0 {
+        let new = style & WS_EX_NOACTIVATE as isize == 0;
+        if new {
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
             // Windows 11 gives every window a shadow and round corners, which would show
             // as a faint box around the pill.
@@ -401,8 +403,15 @@ fn settle_window() {
             }
         }
         let left = (GetSystemMetrics(SM_CXSCREEN) - (area.right - area.left)) / 2;
-        if (area.left, area.top) != (left, 8) {
+        let moved = (area.left, area.top) != (left, 8);
+        if moved {
             SetWindowPos(window, HWND_TOPMOST, left, 8, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if new || moved {
+            // It still leaves a grey line along the edge, so cut off the outermost pixels.
+            // Windows owns the region from here on.
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            SetWindowRgn(window, CreateRectRgn(1, 1, width - 1, height - 1), 1);
         }
     }
 }

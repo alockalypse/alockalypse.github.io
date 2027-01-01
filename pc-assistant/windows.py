@@ -7,12 +7,16 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
 from pathlib import Path
 
 PLAY_PAUSE, NEXT_TRACK, PREVIOUS_TRACK = 0xB3, 0xB0, 0xB1
+
+# Apps whose windows belong to a different program from the one that starts them.
+WINDOW_PROGRAMS = {"steam.exe": "steamwebhelper.exe"}
 
 
 class ActionError(Exception):
@@ -29,11 +33,14 @@ def _need_windows() -> None:
 
 def start_menu_apps() -> dict[str, str]:
     """Start menu name -> app ID, from Windows itself. The command is fixed text."""
+    done = _powershell("ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID)")
+    return {item["Name"]: item["AppID"] for item in done}
+
+
+def _powershell(script: str) -> list[dict[str, str]]:
+    """Run one of the fixed scripts in this file, which answers in JSON."""
     powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-        "ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID)"
-    )
+    script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script
     done = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
@@ -41,7 +48,50 @@ def start_menu_apps() -> dict[str, str]:
         check=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    return {item["Name"]: item["AppID"] for item in json.loads(done.stdout.decode("utf-8-sig"))}
+    return json.loads(done.stdout.decode("utf-8-sig"))
+
+
+def installed_apps() -> list[dict[str, str]]:
+    """The Start menu again, with a guess at the program behind each app's windows."""
+    done = _powershell(
+        "function Store-Program($id) {"  # a Store app's program is named in its manifest
+        "  $family, $app = $id -split '!';"
+        "  $package = Get-AppxPackage -Name ($family -replace '_[^_]*$') | Select-Object -First 1;"
+        "  if (-not $package) { return '' };"
+        "  [xml]$manifest = Get-Content -LiteralPath (Join-Path $package.InstallLocation 'AppxManifest.xml');"
+        "  [string]($manifest.Package.Applications.Application | Where-Object Id -eq $app).Executable };"
+        "$items = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').Items();"
+        "ConvertTo-Json -Compress -InputObject @($items | ForEach-Object { [pscustomobject]@{"
+        "name = $_.Name; id = $_.Path;"
+        "target = $(if ($_.Path -like '*_*!*') { try { Store-Program $_.Path } catch { '' } }"
+        "  else { [string]$_.ExtendedProperty('System.Link.TargetParsingPath') });"
+        "arguments = [string]$_.ExtendedProperty('System.Link.Arguments') } })"
+    )
+    apps = {
+        item["name"]: guess_program(item["id"], item["target"] or "", item["arguments"])
+        for item in done
+        if not re.search(r"\buninstall", item["name"], re.I)
+        and ((item["target"] or "").casefold().endswith(".exe") or not item["target"])  # not a web page or manual
+    }
+    return [{"name": name, "program": apps[name]} for name in sorted(apps, key=str.casefold)]
+
+
+def guess_program(app_id: str, target: str, arguments: str) -> str:
+    """Empty if there's no telling, as for Store apps. The user can then choose it."""
+    started = re.search(r'--processStart[ =]+"?([^"\\/]+?\.exe)', arguments, re.I)  # how Discord and others start
+    if started:
+        return started[1]
+    for path in (target, app_id):
+        program = re.split(r"[\\/]", path)[-1]
+        if program.casefold().endswith(".exe") and program.casefold() != "update.exe":
+            return WINDOW_PROGRAMS.get(program.casefold(), program)
+    return ""
+
+
+def open_programs() -> list[str]:
+    """The programs that have a window open now."""
+    found = {program.casefold(): program for _, program in _windows() if program}
+    return sorted(found.values(), key=str.casefold)
 
 
 def launch_app_id(app_id: str) -> None:
@@ -51,6 +101,11 @@ def launch_app_id(app_id: str) -> None:
 
 def _windows_of(process: str) -> list[int]:
     """The normal, visible windows belonging to one program, such as Spotify.exe."""
+    return [window for window, program in _windows() if program.casefold() == process.casefold()]
+
+
+def _windows() -> list[tuple[int, str]]:
+    """Every normal, visible window and its program. The one used most recently is first."""
     _need_windows()
     from ctypes import wintypes as w
 
@@ -77,13 +132,12 @@ def _windows_of(process: str) -> list[int]:
         finally:
             kernel32.CloseHandle(handle)
 
-    windows: list[int] = []
+    windows: list[tuple[int, str]] = []
 
     def visit(window: int, _: int) -> bool:
         main_window = not user32.GetWindow(window, 4)  # 4 = its owner; pop-ups have one
         if main_window and user32.IsWindowVisible(window) and user32.GetWindowTextLengthW(window):
-            if program(window).casefold() == process.casefold():
-                windows.append(window)
+            windows.append((window, program(window)))
         return True
 
     user32.EnumWindows(callback_type(visit), 0)

@@ -7,8 +7,15 @@ From the app:  {"do": "text", "text": "open spotify"}     a typed request
                {"do": "mic"}                              start listening, or stop and send
                {"do": "cancel"}                           stop listening or speaking, send nothing
                {"do": "set", "speak": true, "test_mode": false, "wake": true}
-To the app:    {"event": "ready", "shortcut": "ctrl+shift+f9", "speak": false, "wake_word": "Vesper",
-                "missed_file": "C:\\\\..."}
+               {"do": "save", "settings": {...}}          choices from the settings window
+               {"do": "list_apps"}                        for choosing one in the settings window
+               {"do": "try_voice"}                        say something in the chosen voice
+To the app:    {"event": "ready", "settings": {...}, "speak": false, "missed_file": "C:\\\\..."}
+                                                          user_settings.py has what is in the settings
+               {"event": "saved", "settings": {...}}      they are in use now
+               {"event": "refused", "text": "..."}        nothing was saved, and why
+               {"event": "apps", "installed": [{"name": "Spotify", "program": "Spotify.exe"}],
+                "open": ["Spotify.exe"]}
                {"event": "state", "state": "loading" | "idle" | "listening" | "awake" | "dictating" | "thinking"}
                ("awake" is waiting for the request, after hearing just the trigger word)
                {"event": "level", "level": 0.4}           how loud you are, while listening or awake
@@ -21,15 +28,18 @@ from __future__ import annotations
 import json
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Callable
 
+import user_settings
 import voice
 from actions import ActionError, Actions
-from assistant import Assistant, Ollama, SetupError
+from assistant import Assistant, Ollama, SetupError, check_settings
 
 NO_VOICE = "Voice isn't ready. To set it up, run: setup.ps1 -Voice"
 
@@ -66,8 +76,9 @@ def beep(pitch: int) -> None:
 
 
 class Bridge:
-    def __init__(self, settings: dict[str, Any], ollama: Ollama, send: Callable[..., None]):
+    def __init__(self, settings: dict[str, Any], ollama: Ollama, send: Callable[..., None], changes_file: Path):
         self.settings, self.ollama, self.send = settings, ollama, send
+        self.changes_file = changes_file
         self.actions = Actions(settings, self.say)
         self.assistant = Assistant(ollama, self.actions, self.say)
         self.listener: Any = None
@@ -88,12 +99,10 @@ class Bridge:
         self._level_sent = 0.0
 
     def start(self) -> None:
-        app = self.settings["app"]
         self.send(
             event="ready",
-            shortcut=app["shortcut"],
+            settings=user_settings.for_window(self.settings),
             speak=self.speak,
-            wake_word=app["wake_word"],
             missed_file=str(self.actions.missed_file),
         )
         self._add(self._load)
@@ -137,6 +146,50 @@ class Bridge:
                 if isinstance(message.get("wake"), bool):
                     self._wake_wanted = message["wake"]
                     self._switch_wake_word()
+
+            case "save":
+                self._save(message.get("settings"))
+            case "list_apps":
+                threading.Thread(target=self._list_apps, daemon=True).start()
+            case "try_voice":
+                self._hush()
+                self._add(self._try_voice)
+
+    # ---------- The settings window ----------
+
+    def _save(self, shown: Any) -> None:
+        try:
+            changes = user_settings.from_window(shown)
+            settings = user_settings.merge(self.settings, changes)
+            check_settings(settings, "Settings")
+            user_settings.write(self.changes_file, changes)
+        except (user_settings.Refused, SetupError) as exc:
+            self.send(event="refused", text=str(exc))
+            return
+        except OSError as exc:
+            self.send(event="refused", text=f"I couldn't save that: {exc.strerror}")
+            return
+        self.settings = settings
+        self.actions.use_settings(settings)
+        self.assistant.settings_changed()
+        if self.speaker:
+            self.speaker.voice, self.speaker.speed = settings["voice"]["voice"], settings["voice"]["speed"]
+        self.send(event="saved", settings=user_settings.for_window(settings))
+
+    def _list_apps(self) -> None:
+        try:
+            installed = self.actions.pc.installed_apps()
+            programs = self.actions.pc.open_programs()
+        except (ActionError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            self.send(event="refused", text="I couldn't read your Start menu.")
+            return
+        programs = [program for program in programs if program.casefold() not in user_settings.SHARED_PROGRAMS]
+        self.send(event="apps", installed=installed, open=programs)
+
+    def _try_voice(self) -> None:
+        self._load_speaker()
+        if self.speaker:
+            self.speaker.say("Hello. This is how I sound.")
 
     def _switch_microphone(self) -> None:
         if self._stop_dictating():
@@ -391,7 +444,7 @@ class Bridge:
                 self.send(event="state", state=state)
 
 
-def run(settings: dict[str, Any], ollama: Ollama) -> int:
+def run(settings: dict[str, Any], ollama: Ollama, changes_file: Path, problem: str) -> int:
     commands, output = sys.stdin, sys.stdout
     commands.reconfigure(encoding="utf-8", errors="replace")
     sys.stdout = sys.stderr  # anything printed by a library must not mix with the messages
@@ -401,8 +454,10 @@ def run(settings: dict[str, Any], ollama: Ollama) -> int:
         with lock:  # plain ASCII JSON, so the console's encoding doesn't matter
             print(json.dumps(event), file=output, flush=True)
 
-    bridge = Bridge(settings, ollama, send)
+    bridge = Bridge(settings, ollama, send, changes_file)
     bridge.start()
+    if problem:
+        send(event="problem", text=problem)
     for line in commands:  # ends when the app closes
         try:
             bridge.command(json.loads(line))

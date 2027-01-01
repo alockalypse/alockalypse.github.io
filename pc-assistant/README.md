@@ -18,7 +18,7 @@ It can do these things:
 | "find my tax return" | Lists files with those words in the name |
 | "make a note to buy milk" | Adds a line to one notes file |
 
-If it can't do something, it adds your request to `vesper-missed.txt` in your user folder, as ideas for what to add next. Only requests meant for it are listed, and the file stays on your PC. In the app, **Missed requests** opens it.
+If it can't do something, it adds your request to `vesper-missed.txt` in your user folder, as ideas for what to add next. Only requests meant for it are listed, and the file stays on your PC. The settings window shows the list too.
 
 Closing is never forced, so an app can still ask about unsaved work. Some apps, such as Discord and Steam, may keep running in the tray.
 
@@ -63,24 +63,26 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Voice -App
 ```
 
 - **The bar:** type a request and press Enter, or click the ring to start and stop listening. The arrow shows earlier replies and the three dots open the options. Drag it by any empty part.
-- **Shortcut:** press Ctrl+Shift+F9 in any program to start listening, and again to send what you said. It beeps when it starts and stops. Listening also stops by itself after 30 seconds. Untick **Shortcut** to turn it off.
-- **Listen for "Vesper":** once ticked, say "Vesper, open Spotify" in one go, or "Vesper", wait for the beep, then ask. It starts off, because it keeps the microphone open. Phrases that don't start with the word are thrown away, and no sound is saved or leaves the PC. You can change the word in the settings.
+- **Shortcut:** press Ctrl+Shift+F9 in any program to start listening, and again to send what you said. It beeps when it starts and stops. Listening also stops by itself after 30 seconds. You can change it or turn it off in the settings.
+- **Listen for "Vesper":** once turned on, say "Vesper, open Spotify" in one go, or "Vesper", wait for the beep, then ask. It starts off, because it keeps the microphone open. Phrases that don't start with the word are thrown away, and no sound is saved or leaves the PC. You can change the word in the settings.
 - **Dictation:** say "type" and then your words, or just "dictate" to keep going until you say "stop dictating", press the shortcut, or pause for 30 seconds. It types your exact words wherever the cursor is, a second or two after each pause. It never presses Enter, and it stops if you change window.
 - **Floating island:** a glowing ring at the top of the main screen that opens out to show what it hears and does. Clicks go through it. While the trigger word is on, a dim ring stays as a sign that the microphone is open. Games in exclusive full screen may hide it, so use borderless.
-- **Speak replies** and **Test mode** are in the options too.
-- **Settings file** opens `settings.toml`, where you can change the shortcut. Press **Restart** afterwards.
+- **Settings:** open them from the three dots. Press **Save** and they are used straight away, without a restart.
 
 The app loads the model when it opens and when you start listening, so replies are quicker. Ollama frees the graphics memory after about 5 minutes without use. The shortcut works while the window is minimised. Closing the window stops the assistant and any timers.
 
 ## Change the settings
 
-Approved apps, modes, search folders, the notes file, the model and the keys are in `settings.toml`. An app's name there must match its name in the Start menu. To close or minimise it too, add its program under `[programs]`. To check your changes:
+In the app, the settings window has:
 
-```powershell
-.\.venv\Scripts\python.exe assistant.py --check
-```
+- **General:** the trigger word, the shortcut (click it and press the keys), the floating island and test mode
+- **Apps:** search your Start menu to add one, and choose what you call it
+- **Modes:** name a mode, then choose which apps it opens, closes or minimises
+- **Voice:** spoken replies, the voice and its speed
+- **Files:** the folders it searches, and the file that notes are added to
+- **Missed requests:** what it couldn't do
 
-If you commit from this folder, check `settings.toml` first, because your own paths would be in it.
+Your choices are kept in `my-settings.json`, which Git ignores. The defaults are in `settings.toml`, along with a few things that the window leaves out, such as the model, and the PowerShell options. `assistant.py --check` checks that everything is ready.
 
 ## What goes online
 

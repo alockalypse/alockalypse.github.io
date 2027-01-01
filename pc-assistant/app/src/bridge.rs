@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::settings::{Installed, Settings};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
@@ -31,10 +33,22 @@ pub enum State {
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
     Ready {
-        shortcut: String,
+        settings: Settings,
         speak: bool,
-        wake_word: String,
         missed_file: PathBuf,
+    },
+    /// These settings were saved, and are in use now.
+    Saved {
+        settings: Settings,
+    },
+    /// Nothing was saved.
+    Refused {
+        text: String,
+    },
+    /// For choosing one in the settings window.
+    Apps {
+        installed: Vec<Installed>,
+        open: Vec<String>,
     },
     /// How loud the microphone is, from 0 to 1.
     Level {
@@ -97,6 +111,18 @@ impl Sender {
 
     pub fn wake(&self, on: bool) {
         self.send(json!({"do": "set", "wake": on}));
+    }
+
+    pub fn save(&self, settings: &Settings) {
+        self.send(json!({"do": "save", "settings": settings}));
+    }
+
+    pub fn list_apps(&self) {
+        self.send(json!({"do": "list_apps"}));
+    }
+
+    pub fn try_voice(&self) {
+        self.send(json!({"do": "try_voice"}));
     }
 
     pub fn test_mode(&self, on: bool) {
@@ -214,17 +240,38 @@ pub fn find_folder(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{AppRow, Mode};
 
     #[test]
     fn understands_every_event() {
         assert_eq!(
             parse(
-                r#"{"event": "ready", "shortcut": "f9", "speak": true, "wake_word": "Vesper", "missed_file": "m.txt"}"#
+                r#"{"event": "ready", "speak": true, "missed_file": "m.txt", "settings": {
+                    "apps": [{"say": "chrome", "name": "Google Chrome", "program": "chrome.exe"}],
+                    "modes": [{"name": "work", "open": ["chrome"], "close": [], "minimise": []}],
+                    "shortcut": "f9", "wake_word": "Vesper", "voice": "af_heart", "speed": 1,
+                    "search_folders": ["~/Documents"], "notes_file": "n.txt"}}"#
             ),
             Some(Event::Ready {
-                shortcut: "f9".into(),
+                settings: Settings {
+                    apps: vec![AppRow {
+                        say: "chrome".into(),
+                        name: "Google Chrome".into(),
+                        program: "chrome.exe".into(),
+                    }],
+                    modes: vec![Mode {
+                        name: "work".into(),
+                        open: vec!["chrome".into()],
+                        ..Default::default()
+                    }],
+                    shortcut: "f9".into(),
+                    wake_word: "Vesper".into(),
+                    voice: "af_heart".into(),
+                    speed: 1.0,
+                    search_folders: vec!["~/Documents".into()],
+                    notes_file: "n.txt".into(),
+                },
                 speak: true,
-                wake_word: "Vesper".into(),
                 missed_file: "m.txt".into()
             })
         );

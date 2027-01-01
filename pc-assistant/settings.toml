@@ -1,4 +1,5 @@
-# Settings for the assistant. Restart it after changing anything here.
+# The defaults. The app has a settings window, and choices made there are used instead
+# of these. They are kept in my-settings.json. Restart after changing anything here.
 # Put Windows paths in 'single quotes', so that backslashes work.
 
 # Any Ollama model that supports tools. If you change it, run: ollama pull <name>

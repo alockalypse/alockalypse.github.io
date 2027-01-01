@@ -1,17 +1,18 @@
-//! Vesper, a slim glass bar for the PC assistant: a box to type in, what it did, a keyboard shortcut, a trigger word and a floating island. The last three
-//! can each be switched on and off.
+//! Vesper, a slim glass bar for the PC assistant: a box to type in, what it did, a
+//! keyboard shortcut, a trigger word and a floating island. The last three can each be
+//! switched on and off.
 //!
 //! It can't do anything to the PC itself. It only passes requests to
-//! assistant.py, and opens settings.toml when asked.
+//! assistant.py, along with any changes made in the settings window.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
 mod glass;
 mod island;
+mod settings;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use island::{Island, Mood};
 use serde::{Deserialize, Serialize};
+use settings::{Settings, Switches, Window};
 
 const MAX_LINES: usize = 200;
 const PROBLEM: Color32 = Color32::from_rgb(230, 120, 80);
@@ -55,7 +57,7 @@ struct Choices {
     /// Off until it's ticked, because it keeps the microphone open.
     wake_on: bool,
     island_on: bool,
-    /// Empty until it's changed here. Until then settings.toml decides.
+    /// Empty until it's changed in the app. Until then settings.toml decides.
     speak: Option<bool>,
 }
 
@@ -108,6 +110,9 @@ struct App {
     wake_word: String,
     missed_file: PathBuf,
     island: Island,
+    window: Window,
+    /// Let go of the shortcut while a new one is being chosen.
+    capturing: bool,
     lines: Vec<Line>,
     /// The latest reply shows under the bar until then.
     fresh_until: Option<Instant>,
@@ -135,6 +140,8 @@ impl App {
             wake_word: "Vesper".into(),
             missed_file: PathBuf::new(),
             island: Island::default(),
+            window: Window::default(),
+            capturing: false,
             lines: Vec::new(),
             fresh_until: None,
             below: Below::Nothing,
@@ -151,8 +158,11 @@ impl App {
 
     fn start(&mut self, context: &egui::Context) {
         self.stop();
+        // Name the main window, or this would redraw whichever one was being drawn just then.
         let wake = context.clone();
-        match Bridge::start(&self.folder, move || wake.request_repaint()) {
+        match Bridge::start(&self.folder, move || {
+            wake.request_repaint_of(egui::ViewportId::ROOT)
+        }) {
             Ok(bridge) => {
                 // This runs as soon as the shortcut is pressed, even when the window is minimised.
                 let sender = bridge.sender.clone();
@@ -161,6 +171,7 @@ impl App {
                         sender.microphone();
                     }
                 }));
+                self.window.running(Some(bridge.sender.clone()));
                 self.state = State::Loading;
                 self.bridge = Some(bridge);
             }
@@ -170,6 +181,7 @@ impl App {
 
     fn stop(&mut self) {
         self.release_shortcut();
+        self.window.running(None);
         self.bridge = None;
         self.state = State::Stopped;
         self.waking = false;
@@ -187,24 +199,22 @@ impl App {
         while let Some(event) = self.bridge.as_ref().and_then(|b| b.events.try_recv().ok()) {
             match event {
                 Event::Ready {
-                    shortcut,
+                    settings,
                     speak,
-                    wake_word,
                     missed_file,
                 } => {
                     self.missed_file = missed_file;
-                    self.wake_word = wake_word;
-                    self.shortcut_name = shortcut;
                     self.speak = self.choices.speak.unwrap_or(speak);
                     if let Some(bridge) = &self.bridge {
                         bridge.sender.speak(self.speak);
                         bridge.sender.test_mode(self.test_mode);
                         bridge.sender.wake(self.choices.wake_on);
                     }
-                    if self.choices.shortcut_on {
-                        self.register_shortcut();
-                    }
+                    self.use_settings(settings, false);
                 }
+                Event::Saved { settings } => self.use_settings(settings, true),
+                Event::Refused { text } => self.window.problem(text),
+                Event::Apps { installed, open } => self.window.apps(installed, open),
                 Event::State { state } => self.state = state,
                 Event::Level { level } => self.island.hear(level),
                 Event::Wake { on } => self.waking = on,
@@ -230,25 +240,37 @@ impl App {
 
     // ---------- The keyboard shortcut ----------
 
-    fn register_shortcut(&mut self) {
+    fn use_settings(&mut self, settings: Settings, saved: bool) {
+        self.wake_word = settings.wake_word.clone();
+        self.shortcut_name = settings.shortcut.clone();
+        self.window.in_use(settings, saved);
+        self.update_shortcut();
+    }
+
+    /// Register it with Windows, or let go of it.
+    fn update_shortcut(&mut self) {
         self.release_shortcut();
-        let name = self.shortcut_name.clone();
-        let Ok(hotkey) = HotKey::from_str(&name) else {
-            self.add(
-                Who::Problem,
-                format!("I don't understand the shortcut \"{name}\"."),
-                "Change it under [app] in settings.toml, then press Restart.".into(),
-            );
+        if !self.choices.shortcut_on || self.capturing || self.shortcut_name.is_empty() {
             return;
-        };
-        match self.hotkeys.as_ref().map(|hotkeys| hotkeys.register(hotkey)) {
-            Some(Ok(())) => self.shortcut = Some(hotkey),
-            _ => self.add(
-                Who::Problem,
-                format!("I couldn't turn on {name}. Another program may be using it."),
-                "Choose a different one under [app] in settings.toml, then press Restart.".into(),
-            ),
         }
+        let name = self.shortcut_name.clone();
+        let problem = match HotKey::from_str(&name) {
+            Err(_) => "It isn't one I understand.",
+            Ok(hotkey) => match self.hotkeys.as_ref().map(|hotkeys| hotkeys.register(hotkey)) {
+                Some(Ok(())) => {
+                    self.shortcut = Some(hotkey);
+                    return;
+                }
+                _ => "Another program may be using it.",
+            },
+        };
+        let text = format!("I couldn't turn on {}. {problem}", settings::pretty(&name));
+        self.window.problem(format!("{text} Choose a different one."));
+        self.add(
+            Who::Problem,
+            text,
+            "Choose a different one in the settings.".into(),
+        );
     }
 
     fn release_shortcut(&mut self) {
@@ -263,15 +285,43 @@ impl App {
         }
     }
 
-    fn open_file(&mut self, file: PathBuf) {
-        let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
-        if let Err(error) = Command::new(editor).arg(&file).spawn() {
-            self.add(
-                Who::Problem,
-                format!("I couldn't open {}: {error}", file.display()),
-                String::new(),
-            );
+    // ---------- The switches, which are in the bar's options and the settings window ----------
+
+    fn switches(&self) -> Switches {
+        Switches {
+            wake: self.choices.wake_on,
+            shortcut: self.choices.shortcut_on,
+            island: self.choices.island_on,
+            speak: self.speak,
+            test_mode: self.test_mode,
         }
+    }
+
+    fn switch(&mut self, new: Switches) {
+        let old = self.switches();
+        self.choices.wake_on = new.wake;
+        self.choices.shortcut_on = new.shortcut;
+        self.choices.island_on = new.island;
+        self.speak = new.speak;
+        self.test_mode = new.test_mode;
+        if new.speak != old.speak {
+            self.choices.speak = Some(new.speak);
+        }
+        if let Some(bridge) = &self.bridge {
+            if new.wake != old.wake {
+                bridge.sender.wake(new.wake);
+            }
+            if new.speak != old.speak {
+                bridge.sender.speak(new.speak);
+            }
+            if new.test_mode != old.test_mode {
+                bridge.sender.test_mode(new.test_mode);
+            }
+        }
+        if new.shortcut != old.shortcut {
+            self.update_shortcut();
+        }
+        self.save_choices();
     }
 
     // ---------- The window ----------
@@ -366,66 +416,23 @@ impl App {
 
     fn options(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            let before = self.switches();
+            let mut switches = before;
             let wake = format!("Listen for \"{}\" (keeps the microphone open)", self.wake_word);
-            if ui.checkbox(&mut self.choices.wake_on, wake).changed() {
-                if let Some(bridge) = &self.bridge {
-                    bridge.sender.wake(self.choices.wake_on);
-                }
-                self.save_choices();
-            }
-            let label = if self.shortcut_name.is_empty() {
-                "Shortcut".to_owned()
-            } else {
-                format!("Shortcut ({})", self.shortcut_name)
-            };
-            if ui.checkbox(&mut self.choices.shortcut_on, label).changed() {
-                if !self.choices.shortcut_on {
-                    self.release_shortcut();
-                } else if !self.shortcut_name.is_empty() {
-                    self.register_shortcut();
-                }
-                self.save_choices();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.speak, "Speak replies").changed() {
-                self.choices.speak = Some(self.speak);
-                if let Some(bridge) = &self.bridge {
-                    bridge.sender.speak(self.speak);
-                }
-                self.save_choices();
-            }
-            if ui
-                .checkbox(&mut self.choices.island_on, "Floating island")
-                .changed()
-            {
-                self.save_choices();
-            }
-            let test_mode = ui.checkbox(&mut self.test_mode, "Test mode (only says what it would do)");
-            if test_mode.changed()
-                && let Some(bridge) = &self.bridge
-            {
-                bridge.sender.test_mode(self.test_mode);
+            ui.checkbox(&mut switches.wake, wake);
+            ui.checkbox(&mut switches.test_mode, "Test mode");
+            if switches != before {
+                self.switch(switches);
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Settings file").clicked() {
-                self.open_file(self.folder.join("settings.toml"));
+            if ui.button("Settings").clicked() {
+                self.below = Below::Nothing;
+                self.window.open(ui.ctx(), &self.missed_file);
             }
-            if ui.button("Missed requests").clicked() {
-                if self.missed_file.is_file() {
-                    self.open_file(self.missed_file.clone());
-                } else {
-                    let text = "It hasn't missed any requests yet.";
-                    self.add(Who::Assistant, text.into(), String::new());
-                    self.below = Below::Replies;
-                }
-            }
-            if ui
-                .button(if self.bridge.is_some() { "Restart" } else { "Start" })
-                .clicked()
-            {
+            let restart = if self.bridge.is_some() { "Restart" } else { "Start" };
+            if ui.button(restart).clicked() {
                 self.start(&ui.ctx().clone());
             }
             if ui.button("Minimise").clicked() {
@@ -516,6 +523,14 @@ fn icon_button(
 impl eframe::App for App {
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        let (changed, capturing) = self.window.sync(context, self.switches());
+        if let Some(switches) = changed {
+            self.switch(switches);
+        }
+        if capturing != self.capturing {
+            self.capturing = capturing;
+            self.update_shortcut();
+        }
         self.island
             .update(context, self.choices.island_on, self.state, self.waking);
     }
@@ -544,6 +559,7 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIDTH, height)));
         }
         self.island.show(ui.ctx());
+        self.window.show(ui.ctx());
     }
 
     /// Clear, so that what is behind the glass can be seen.

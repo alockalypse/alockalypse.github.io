@@ -101,15 +101,10 @@ class Actions:
         dry_run: bool = False,
         pc: Any = windows,
     ):
-        self.apps = {k.strip().casefold(): v for k, v in settings["apps"].items()}
-        self.programs = {k.strip().casefold(): v for k, v in settings["programs"].items()}
-        self.search_folders = [Path(p).expanduser() for p in settings["search_folders"]]
-        self.notes_file = Path(settings["notes_file"]).expanduser()
-        self.missed_file = Path(settings["missed_file"]).expanduser()
+        self.use_settings(settings)
         self.announce = announce
         self.dry_run = dry_run
         self.pc = pc
-        self.modes = {k.strip().casefold(): v for k, v in settings["modes"].items()}
         self._installed: dict[str, str] | None = None
         self._timers: list[Timer] = []
         self._lock = threading.Lock()
@@ -129,6 +124,15 @@ class Actions:
             "add_note": self.add_note,
         }
 
+    def use_settings(self, settings: dict[str, Any]) -> None:
+        """Can be called again at any time. Timers carry on."""
+        self.apps = {k.strip().casefold(): v for k, v in settings["apps"].items()}
+        self.programs = {k.strip().casefold(): v for k, v in settings["programs"].items()}
+        self.search_folders = [Path(p).expanduser() for p in settings["search_folders"]]
+        self.notes_file = Path(settings["notes_file"]).expanduser()
+        self.missed_file = Path(settings["missed_file"]).expanduser()
+        self.modes = {k.strip().casefold(): v for k, v in settings["modes"].items()}
+
     def run(self, name: Any, args: Any) -> Result:
         action = self.table.get(name) if isinstance(name, str) else None
         if action is None:
@@ -147,10 +151,10 @@ class Actions:
         return self.open_app(args)  # closed, or only in the tray
 
     def start_mode(self, args: dict[str, Any]) -> Result:
-        """A set of apps to open, close and minimise, chosen by the user in settings.toml."""
+        """A set of apps to open, close and minimise, chosen by the user in the settings."""
         wanted = re.sub(r"\s*mode$", "", _one_line(args.get("mode")).casefold())
         if wanted not in self.modes:
-            raise ActionError(f"There's no {wanted or 'such'} mode in settings.toml.")
+            raise ActionError(f"There's no {wanted or 'such'} mode in your settings.")
         problems = []
         for verb, action in (("close", self.close_app), ("minimise", self.minimise_app), ("open", self.open_app)):
             for app in self.modes[wanted].get(verb, []):
@@ -168,7 +172,7 @@ class Actions:
     def _approved(self, args: dict[str, Any]) -> str:
         wanted = _one_line(args.get("app")).casefold()
         if wanted not in self.apps:
-            raise ActionError(f"{wanted or 'That app'} isn't on your approved list.")
+            raise ActionError(f"{wanted or 'That app'} isn't on your approved list. You can add it in the settings.")
         return wanted
 
     def close_app(self, args: dict[str, Any]) -> Result:
@@ -182,7 +186,7 @@ class Actions:
         name = self.apps[wanted]
         program = self.programs.get(wanted)
         if program is None:
-            raise ActionError(f"I don't know which program {name} is. Add it under [programs] in settings.toml.")
+            raise ActionError(f"I don't know which program {name} is. Choose it in the settings, under Apps.")
         if self.dry_run:
             return Result(f"Test mode: I would {verb} {name}.")
         if not act(program):
@@ -203,7 +207,7 @@ class Actions:
         app_id = by_name.get(menu_name.casefold())
         if app_id is None:
             self._installed = None  # look again next time, it may have just been installed
-            raise ActionError(f"I can't find {menu_name} in your Start menu. Check its name in settings.toml.")
+            raise ActionError(f"I can't find {menu_name} in your Start menu. Check it in the settings, under Apps.")
         try:
             self.pc.launch_app_id(app_id)
         except OSError as exc:
@@ -310,7 +314,7 @@ class Actions:
         if self.dry_run:
             return Result(f"Test mode: I would look for files named like {' '.join(words)}.")
         if not any(folder.is_dir() for folder in self.search_folders):
-            raise ActionError("None of the search folders exist. Check search_folders in settings.toml.")
+            raise ActionError("None of the search folders exist. Choose some in the settings, under Files.")
         found: set[Path] = set()
         deadline, out_of_time = time.monotonic() + SEARCH_SECONDS, False
         for folder in self.search_folders:
@@ -448,7 +452,7 @@ def tool_definitions(app_names: list[str], modes: list[str]) -> list[dict[str, A
             {"text": {"type": "string", "description": "The note, in the user's words"}},
             ["text"],
         ),
-            tool(
+        tool(
             NOT_SUPPORTED,
             "Use this when the user asks you to do something that no other tool can do.",
             {"request": {"type": "string", "description": "What they wanted, in a few words"}},

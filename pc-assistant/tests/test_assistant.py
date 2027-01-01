@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 import app_bridge  # noqa: E402
 import assistant  # noqa: E402
+import user_settings  # noqa: E402
 import voice  # noqa: E402
 import windows  # noqa: E402
 from actions import ActionError, Actions, describe_duration  # noqa: E402
@@ -149,7 +150,7 @@ class ActionTests(Case):
         for name in ("close_app", "minimise_app"):
             for app in ("explorer.exe", "Spotify.exe", "steam", "", None):
                 self.assertIn("approved list", self.refused(name, {"app": app}))
-            self.assertIn("[programs]", self.refused(name, {"app": "vs code"}))
+            self.assertIn("under Apps", self.refused(name, {"app": "vs code"}))
         self.assertEqual((self.closed, self.minimised), (["Spotify.exe"], ["Spotify.exe"]))
 
     def test_closing_an_app_that_is_not_open(self):
@@ -249,7 +250,7 @@ class ActionTests(Case):
 
     def test_missing_search_folders_are_reported(self):
         self.settings["search_folders"] = [str(self.folder / "gone")]
-        self.assertIn("search_folders", self.refused("find_files", {"words": "x"}, self.make_actions()))
+        self.assertIn("under Files", self.refused("find_files", {"words": "x"}, self.make_actions()))
 
     def test_notes_are_only_added(self):
         notes = self.folder / "notes.txt"
@@ -342,7 +343,7 @@ class ConversationTests(Case):
             [
                 ["scroll down", "no action for this"],
                 ["email Sam", "no action for this"],
-                ["open notepad", "notepad isn't on your approved list."],
+                ["open notepad", "notepad isn't on your approved list. You can add it in the settings."],
             ],
         )
         self.assertIn("list of missed", self.said[0][1])
@@ -490,8 +491,11 @@ class AppTests(Case):
         self.model = StandInOllama()
         self.addCleanup(self.model.close)
         self.settings |= {
-            "voice": {"spoken_replies": False, "whisper_model": "w", "voice": "v", "speed": 1.0},
+            "voice": {"spoken_replies": False, "whisper_model": "w", "voice": "af_heart", "speed": 1.0}
+            | {"push_to_talk": False, "talk_key": "right ctrl"},
             "app": {"shortcut": "ctrl+shift+f9", "wake_word": "Vesper"},
+            "model": "m",
+            "ollama_url": "http://localhost",
         }
         self.events = queue.Queue()
         self.listener = mock.Mock()
@@ -510,7 +514,8 @@ class AppTests(Case):
             self.addCleanup(patch.stop)
         self.model.reply()  # answers the warm-up
         self.bridge = app_bridge.Bridge(
-            self.settings, assistant.Ollama(self.model.url, "stand-in"), lambda **event: self.events.put(event)
+            self.settings, assistant.Ollama(self.model.url, "stand-in"), lambda **event: self.events.put(event),
+            self.folder / "my-settings.json",
         )
         self.bridge.actions.pc = self.actions.pc
 
@@ -540,7 +545,7 @@ class AppTests(Case):
 
     def start(self):
         self.bridge.start()
-        self.assertEqual(self.wait_for("ready")["shortcut"], "ctrl+shift+f9")
+        self.assertEqual(self.wait_for("ready")["settings"]["shortcut"], "ctrl+shift+f9")
         self.wait_for("state", state="idle")
 
     def test_typed_request(self):
@@ -551,6 +556,85 @@ class AppTests(Case):
         self.wait_for("you", text="note buy milk")
         self.assertEqual(self.wait_for("reply")["text"], "Noted.")
         self.wait_for("state", state="idle")
+
+    def shown(self, **changes):
+        return user_settings.for_window(self.settings) | changes
+
+    def test_saved_settings_are_used_at_once_and_next_time(self):
+        self.start()
+        steam = {"say": "Steam ", "name": "Steam", "program": "steamwebhelper.exe"}
+        work = {"name": "Work mode", "open": ["steam"], "close": [], "minimise": []}
+        shown = self.shown(apps=[steam], modes=[work], wake_word="Friday", speed=1.2)
+        self.bridge.command({"do": "save", "settings": shown})
+        saved = self.wait_for("saved")["settings"]
+        self.assertEqual((saved["apps"][0]["say"], saved["modes"][0]["name"]), ("steam", "work"))
+        self.model.reply("", call("start_mode", mode="work"))
+        self.bridge.command({"do": "text", "text": "work mode"})
+        self.assertEqual(self.wait_for("reply")["text"], "Work mode is on.")
+        self.assertEqual(self.opened, ["steam-id"])
+        self.assertIn('["work"]', json.dumps(self.model.requests[-1]))
+        loaded, problem = assistant.load_changes(self.settings, self.folder / "my-settings.json")
+        self.assertEqual((problem, user_settings.for_window(loaded)), ("", saved))
+        self.assertEqual(loaded["voice"]["whisper_model"], "w")  # not in the window, so it's kept
+
+    def test_settings_that_cannot_be_saved(self):
+        self.start()
+        app = self.shown()["apps"][0]
+        for changes, expected in (
+            ({"apps": []}, "at least one"),
+            ({"apps": [app, app]}, "both called"),
+            ({"apps": [app | {"say": " "}]}, "name to say"),
+            ({"apps": [app | {"program": "explorer.exe"}], "modes": []}, "can't be used"),
+            ({"apps": [app]}, "isn't in your list"),  # the gaming mode also uses VS Code
+            ({"wake_word": "hey you"}, "one word"),
+            ({"notes_file": "C:/boot.ini"}, "must end in"),
+            ({"speed": 9}, "speed"),
+            ({"modes": "x"}, "couldn't understand"),
+        ):
+            self.bridge.command({"do": "save", "settings": self.shown(**changes)})
+            self.assertIn(expected, self.wait_for("refused")["text"])
+        self.bridge.command({"do": "save"})
+        self.wait_for("refused")
+        self.assertFalse((self.folder / "my-settings.json").exists())
+        self.assertIn("spotify", self.bridge.actions.apps)
+
+    def test_damaged_saved_settings(self):
+        path = self.folder / "my-settings.json"
+        for text in ("{", "[]", '{"app": 1}', '{"apps": {}}', '{"modes": {"x": 1}}', '{"surprise": 1}'):
+            path.write_text(text)
+            settings, problem = assistant.load_changes(self.settings, path)
+            self.assertEqual(settings, self.settings)
+            self.assertIn("using the defaults", problem)
+
+    def test_listing_apps_to_choose_from(self):
+        self.start()
+        pc = self.bridge.actions.pc
+        pc.installed_apps.return_value = [{"name": "Steam", "program": "steamwebhelper.exe"}]
+        pc.open_programs.return_value = ["ApplicationFrameHost.exe", "Discord.exe"]
+        self.bridge.command({"do": "list_apps"})
+        self.assertEqual(self.wait_for("apps")["open"], ["Discord.exe"])
+        pc.installed_apps.side_effect = OSError
+        self.bridge.command({"do": "list_apps"})
+        self.wait_for("refused")
+
+    def test_trying_the_voice(self):
+        self.start()
+        with mock.patch.object(voice, "Speaker") as speaker:
+            self.bridge.command({"do": "save", "settings": self.shown(voice="bm_george")})
+            self.bridge.command({"do": "try_voice"})
+            self.bridge.finish()
+        speaker.assert_called_once_with("bm_george", 1.0)
+        speaker.return_value.say.assert_called_once()
+
+    def test_guessing_an_apps_program(self):
+        for app, expected in (
+            (("Chrome", r"C:\x\chrome.exe", ""), "chrome.exe"),
+            (("com.squirrel.D", r"C:\x\Update.exe", "--processStart Discord.exe"), "Discord.exe"),
+            (("x", r"C:\x\Steam.exe", ""), "steamwebhelper.exe"),
+            ((r"{1AC1}\notepad.exe", "", ""), "notepad.exe"),
+            (("Microsoft.Photos_8w!App", "", ""), ""),
+        ):
+            self.assertEqual(windows.guess_program(*app), expected)
 
     def test_microphone_switches_on_and_off(self):
         self.start()

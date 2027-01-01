@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import user_settings
 from actions import NOT_SUPPORTED, ActionError, Actions, tool_definitions
 from windows import start_menu_apps
 
@@ -87,6 +88,17 @@ def _check_types(found: dict[str, Any], expected: dict[str, Any], where: str) ->
             raise SetupError(f"{where}: {name} has the wrong kind of value")
 
 
+def load_changes(settings: dict[str, Any], path: Path) -> tuple[dict[str, Any], str]:
+    """Add the choices made in the settings window. If that file is damaged, use the
+    defaults and say so, because the window is the only easy place to put it right."""
+    try:
+        merged = user_settings.merge(settings, user_settings.read(path))
+        check_settings(merged, path.name)
+        return merged, ""
+    except (OSError, ValueError, TypeError, AttributeError, SetupError) as exc:
+        return settings, f"I couldn't read your saved settings, so I'm using the defaults. ({exc})"
+
+
 def load_settings(path: Path) -> dict[str, Any]:
     try:
         settings = tomllib.loads(path.read_text(encoding="utf-8-sig"))
@@ -94,27 +106,31 @@ def load_settings(path: Path) -> dict[str, Any]:
         raise SetupError(f"I couldn't read {path}: {exc.strerror}") from exc
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise SetupError(f"{path.name} has a mistake in it: {exc}\nPut Windows paths in 'single quotes'.") from exc
-    _check_types(settings, SETTING_TYPES, path.name)
-    _check_types(settings["voice"], VOICE_TYPES, f"{path.name} [voice]")
-    _check_types(settings["app"], {"shortcut": str, "wake_word": str}, f"{path.name} [app]")
+    check_settings(settings, path.name)
+    return settings
+
+
+def check_settings(settings: dict[str, Any], file: str) -> None:
+    _check_types(settings, SETTING_TYPES, file)
+    _check_types(settings["voice"], VOICE_TYPES, f"{file} [voice]")
+    _check_types(settings["app"], {"shortcut": str, "wake_word": str}, f"{file} [app]")
     if not settings["app"]["wake_word"].isalpha():
-        raise SetupError(f"{path.name}: wake_word must be one word, with letters only")
+        raise SetupError(f"{file}: wake_word must be one word, with letters only")
     if not all(isinstance(p, str) for p in settings["search_folders"]):
-        raise SetupError(f"{path.name}: search_folders must be a list of paths in quotes")
+        raise SetupError(f"{file}: search_folders must be a list of paths in quotes")
     if not settings["apps"] or not all(isinstance(v, str) for v in settings["apps"].values()):
-        raise SetupError(f'{path.name}: each line under [apps] should look like: spotify = "Spotify"')
+        raise SetupError(f'{file}: each line under [apps] should look like: spotify = "Spotify"')
     if not all(isinstance(v, str) for v in settings["programs"].values()):
-        raise SetupError(f'{path.name}: each line under [programs] should look like: spotify = "Spotify.exe"')
+        raise SetupError(f'{file}: each line under [programs] should look like: spotify = "Spotify.exe"')
     approved = {name.strip().casefold() for name in settings["apps"]}
     for name, mode in settings["modes"].items():
         if not isinstance(mode, dict) or mode.keys() - {"open", "close", "minimise"}:
-            raise SetupError(f"{path.name}: [modes.{name}] can have open, close and minimise")
+            raise SetupError(f"{file}: [modes.{name}] can have open, close and minimise")
         for apps in mode.values():
             if not isinstance(apps, list) or not all(isinstance(a, str) for a in apps):
-                raise SetupError(f'{path.name}: in [modes.{name}], list apps like: open = ["spotify"]')
+                raise SetupError(f'{file}: in [modes.{name}], list apps like: open = ["spotify"]')
             if unknown := [a for a in apps if a.strip().casefold() not in approved]:
-                raise SetupError(f"{path.name}: [modes.{name}] uses {unknown[0]}, which isn't under [apps]")
-    return settings
+                raise SetupError(f"{file}: [modes.{name}] uses {unknown[0]}, which isn't under [apps]")
 
 
 # ---------- Talking to Ollama ----------
@@ -200,8 +216,11 @@ class Assistant:
     def __init__(self, ollama: Ollama, actions: Actions, say: Callable[[str, str], None]):
         self.ollama, self.actions, self.say = ollama, actions, say
         self.missed_file = actions.missed_file
-        self.tools = tool_definitions(list(actions.apps), list(actions.modes))
+        self.settings_changed()
         self._history: deque[list[dict[str, Any]]] = deque(maxlen=REMEMBERED_REQUESTS)
+
+    def settings_changed(self) -> None:
+        self.tools = tool_definitions(list(self.actions.apps), list(self.actions.modes))
 
     def handle(self, text: str) -> None:
         user = {"role": "user", "content": text}
@@ -303,7 +322,7 @@ def check(ollama: Ollama, apps: dict[str, str]) -> bool:
             print(f"OK       {name} is in the Start menu")
         else:
             ready = False
-            print(f"PROBLEM  {name} isn't in the Start menu. Fix or remove it in settings.toml")
+            print(f"PROBLEM  {name} isn't in the Start menu. Change it in the settings")
     return ready
 
 
@@ -334,7 +353,8 @@ def spoken_requests(listener: Any, key: str, interrupt: Callable[[], None]):
 
 
 def run(args: argparse.Namespace) -> int:
-    settings = load_settings(args.settings)
+    changes_file = args.settings.with_name(user_settings.FILE_NAME)
+    settings, problem = load_changes(load_settings(args.settings), changes_file)
     voice_settings = settings["voice"]
     ollama = Ollama(settings["ollama_url"], settings["model"])
     if args.check:
@@ -342,7 +362,9 @@ def run(args: argparse.Namespace) -> int:
     if args.app:
         import app_bridge
 
-        return app_bridge.run(settings, ollama)
+        return app_bridge.run(settings, ollama, changes_file, problem)
+    if problem:
+        print(problem)
     ollama.check()
 
     talk = args.talk or (voice_settings["push_to_talk"] and not args.type)
